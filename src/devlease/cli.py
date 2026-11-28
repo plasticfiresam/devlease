@@ -152,7 +152,10 @@ def cmd_status(args) -> int:
         return 0
     for d in state["devices"]:
         l = d["lease"]
-        who = f"held by {l['holder']} for another {int(l['expires_at'] - state['now'])}s: {l['note']}" if l else "free"
+        who = "free"
+        if l:
+            minutes, seconds = divmod(max(0, int(l["expires_at"] - state["now"])), 60)
+            who = f"lease #{l['id']} held by {l['holder']} for another {minutes}m {seconds}s: {l['note']}"
         print(f"{d['kind']:8}{d['name']:34}{d['os']:6}{who}")
     for w in state["waiters"]:
         print(f"waiting: {w['kind']} {w['profile'] or ''} {w['os'] or ''} - {w['holder']}: {w['note']}")
@@ -211,6 +214,9 @@ def cmd_service(args) -> int:
 
 
 def cmd_hook(args) -> int:
+    if args.event == "probe":
+        print("devlease: probe reached the CLI; the hook did not intercept this command", file=sys.stderr)
+        return 1
     from .hook import main as hook_main
     return hook_main()
 
@@ -275,7 +281,8 @@ def build_parser() -> argparse.ArgumentParser:
     sv.set_defaults(fn=cmd_service)
 
     h = sub.add_parser("hook", help="agent hook entry point")
-    h.add_argument("event", choices=["pretool"])
+    h.add_argument("event", choices=["pretool", "probe"],
+                   help="pretool: handle a Bash hook event; probe: check interception in this client")
     h.set_defaults(fn=cmd_hook)
     return p
 

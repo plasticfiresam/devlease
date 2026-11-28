@@ -23,49 +23,81 @@ CAT_DOCUMENT = (
 )
 SHELL_SYNTAX = re.compile(
     r"(?P<text>(?<!\S)--(?:description|body|title)[ \t]+(?:"
-    + CAT_DOCUMENT + r"""|'[^']*'|"(?:\\.|[^"$`\\])*"))"""
-    r"""|'[^']*'|"(?:\\.|[^"\\])*"|\\.|[<>]&|&>>?|(?P<separator>&&|\|\||[;&|()\n])""",
+    + CAT_DOCUMENT + r"""|'[^']*'|"(?:\\.|[^"$`\\])*"))(?=$|[ \t\n;&|()<>])"""
+    r"|(?P<ignore>[ \t]+|\\\n|#[^\n]*)"
+    r"|[<>]&|&>>?|[<>]+|(?P<separator>&&|\|\||[;&|()\n])"
+    # Consume a whole word, including quoted and escaped pieces. An embedded # stays in the word.
+    r"""|(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^ \t\n;&|()<>'"\\])+|.""",
     re.DOTALL,
 )
-MR_CREATE = re.compile(r"\s*(?:glab\s+mr|gh\s+pr)\s+create\b")
+ASSIGNMENT = re.compile(r"([a-zA-Z_][a-zA-Z_0-9]*)=(.*)", re.DOTALL)
+VARIABLE = re.compile(r"\$(?:\{([a-zA-Z_][a-zA-Z_0-9]*)\}|([a-zA-Z_][a-zA-Z_0-9]*))")
 
 
 def shell_commands(command: str):
-    """Split at shell operators outside quotes; keep unknown command text for inspection."""
-    parts = []
-    end = 0
+    """Yield the words of each simple command and the operator that follows it."""
+    words = []
     for token in SHELL_SYNTAX.finditer(command):
-        parts.append(command[end:token.start()])
-        end = token.end()
         if token["separator"]:
-            yield "".join(parts).strip()
-            parts.clear()
-        elif token["text"] and MR_CREATE.match("".join(parts)):
-            parts.append(" ")  # the literal description cannot drive a device
-        else:
-            parts.append(token[0])
-    parts.append(command[end:])
-    yield "".join(parts).strip()
+            yield words, token[0]
+            words = []
+        elif token["text"] and words[:3] in (["glab", "mr", "create"], ["gh", "pr", "create"]):
+            continue  # the literal description cannot drive a device
+        elif not token["ignore"]:
+            words.append(token[0])
+    yield words, ""
+
+
+def record_assignments(words, variables):
+    """Only standalone assignments and explicit exports survive a simple command."""
+    exporting = words[:1] == ["export"]
+    bindings = []
+    for word in words[1:] if exporting else words:
+        binding = ASSIGNMENT.fullmatch(word)
+        if binding:
+            bindings.append(binding.groups())
+        elif not exporting:
+            return  # a command name: preceding assignments are temporary, later words are arguments
+
+    for name, value in bindings:
+        if value.startswith("'") and value.endswith("'"):
+            variables[name] = value[1:-1]
+            continue
+        if value.startswith('"') and value.endswith('"'):
+            value = value[1:-1]
+        ref = VARIABLE.fullmatch(value)
+        variables[name] = variables.get(ref[1] or ref[2], "") if ref else value
+
+
+def check_command(words, variables, active_ids, pool_ids):
+    part = " ".join(words)
+    if re.match(r"(?:\S*/)?devlease(?:\s|$)", part):
+        return None
+    for pattern, label in CREATE:
+        if re.search(pattern, part):
+            return f"`{label}` is not allowed: devices are created only through the pool. {HELP}"
+    if USES.search(part):
+        tokens = set(re.findall(r"[\w.:\-]+", part))
+        tokens.update(variables.get(ref[1] or ref[2]) for ref in VARIABLE.finditer(part))
+        idle = (tokens & pool_ids) - active_ids
+        if idle:
+            return f"{sorted(idle)[0]} is not leased by anyone. {HELP}"
+    return None
 
 
 def check(command: str, active_ids: set, pool_ids: set) -> str | None:
     """Return the reason to block the command, or None."""
-    assignments = {}
-    for part in shell_commands(command):
-        if re.match(r"(?:\S*/)?devlease(?:\s|$)", part):
-            continue
-        for pattern, label in CREATE:
-            if re.search(pattern, part):
-                return f"`{label}` is not allowed: devices are created only through the pool. {HELP}"
-        # Agents often put the literal serial in a variable before invoking adb.
-        for name, value in re.findall(r"""(?:^|\s)(\w+)=['"]?([\w.:\-]+)['"]?(?=\s|$)""", part):
-            assignments[name] = value
-        if USES.search(part):
-            tokens = set(re.findall(r"[\w.:\-]+", part))
-            tokens.update(assignments.get(name) for name in re.findall(r"\$\{?(\w+)", part))
-            idle = (tokens & pool_ids) - active_ids
-            if idle:
-                return f"{sorted(idle)[0]} is not leased by anyone. {HELP}"
+    scopes = [{}]
+    for words, separator in shell_commands(command):
+        if words:
+            reason = check_command(words, scopes[-1], active_ids, pool_ids)
+            if reason:
+                return reason
+            record_assignments(words, scopes[-1])
+        if separator == "(":
+            scopes.append(scopes[-1].copy())
+        elif separator == ")" and len(scopes) > 1:
+            scopes.pop()
     return None
 
 

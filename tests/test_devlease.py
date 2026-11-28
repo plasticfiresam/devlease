@@ -284,6 +284,44 @@ class Hook(Base):
         self.assertEqual(self.hook("bash <<'SCRIPT'\nxcrun simctl create X Y Z\nSCRIPT").returncode, 2)
         self.assertEqual(self.hook('glab mr create --description "$(xcrun simctl clone X Y)"').returncode, 2)
 
+    def test_shell_comments_end_at_newline_and_only_start_at_a_word_boundary(self):
+        self.cli("status")
+        device_command = "adb -s emulator-5554 shell ls"
+        for prefix in ("# ", "devlease status # example; ", "true;# ", "true && # "):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(self.hook(prefix + device_command).returncode, 0)
+                self.assertEqual(self.hook(prefix + "ignored\n" + device_command).returncode, 2)
+        for word in ("https://example.org/#docs", "'#'", '"#"', r"\#", r"escaped\ #", "''#"):
+            with self.subTest(word=word):
+                self.assertEqual(self.hook(f"echo {word}; {device_command}").returncode, 2)
+
+    def test_subshell_inherits_bindings_and_never_changes_its_parent(self):
+        self.cli("status")
+        use = 'adb -s "$S" shell ls'
+        for script, code in (
+                (f"S=emulator-5554; ({use})", 2),
+                (f"S=emulator-5554; (S=unused; {use})", 0),
+                (f"S=emulator-5554; (S=unused); {use}", 2),
+                (f"S=unused; (S=emulator-5554; (S=unused); {use})", 2),
+                (f"(S=emulator-5554); {use}", 0)):
+            with self.subTest(script=script):
+                self.assertEqual(self.hook(script).returncode, code)
+
+    def test_only_shell_assignments_persist_between_commands(self):
+        self.cli("status")
+        for middle, code in (("echo S=unused", 2), ("S=unused true", 2), ("S=unused", 0),
+                             ("export S=unused", 0), ("echo 'text S=unused more'", 2)):
+            with self.subTest(middle=middle):
+                self.assertEqual(self.hook(f'S=emulator-5554; {middle}; adb -s "$S" shell ls').returncode, code)
+        self.assertEqual(self.hook('S=emulator-5554; S=unused adb -s "$S" shell ls').returncode, 2)
+
+    def test_variable_assignment_copies_the_current_value(self):
+        self.cli("status")
+        for value, code in (("emulator-5554", 2), ("$S", 2), ('"${S}"', 2), ("'$S'", 0)):
+            with self.subTest(value=value):
+                script = f'S=emulator-5554; T={value}; S=unused; adb -s "$T" shell ls'
+                self.assertEqual(self.hook(script).returncode, code)
+
     def test_probe_distinguishes_a_hook_denial_from_direct_execution(self):
         self.acquire("--profile", "tablet", ttl="1s")
         time.sleep(1.1)

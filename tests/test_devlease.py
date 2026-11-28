@@ -139,6 +139,13 @@ class Leasing(Base):
         out = self.cli("acquire", "--kind", "android", "--ttl", "5m")
         self.assertEqual(json.loads(out.stdout)["serial"], "emulator-5554")
 
+    def test_text_status_identifies_the_lease_and_time_left(self):
+        lease = self.acquire("--profile", "tablet", "--note", "screenshots", ttl="15m")
+        status = self.cli("status")
+        self.assertRegex(status.stdout, rf"iPad.*lease #{lease['lease']}\b.*held by test.*\d+m \d+s.*screenshots")
+        devices = json.loads(self.cli("status", "--json").stdout)["devices"]
+        self.assertTrue(any(d["lease"] and d["lease"]["id"] == lease["lease"] for d in devices))
+
     def test_run_exports_the_device_and_releases_after_the_command(self):
         out = self.cli("run", "--kind", "ios", "--ttl", "5m", "--profile", "tablet", "--",
                        sys.executable, "-c", "import os,sys;print(os.environ['DEVLEASE_DEVICE']);sys.exit(7)")
@@ -195,6 +202,33 @@ class Requests(Base):
         self.assertEqual(json.loads(out.stdout)["status"], "failed")
         self.assertIn("not installed", json.loads(out.stdout)["error"])
 
+    def test_missing_image_suggests_installed_packages_for_the_requested_api(self):
+        # Exercise the real Android backend without running an emulator or modifying the host SDK.
+        del self.env["DEVLEASE_FAKE_FILE"]
+        self.env.update(ANDROID_HOME=str(self.dir / "sdk"), ANDROID_AVD_HOME=str(self.dir / "avds"))
+        images = self.dir / "sdk" / "system-images"
+        for path in ("android-36/google_apis_ps16k/arm64-v8a", "android-36/default/x86_64",
+                     "android-35/other/arm64-v8a"):
+            (images / path).mkdir(parents=True)
+        out = self.request("--name", "New", "--profile", "pixel_7", "--os", "36")
+        self.assertEqual(out.returncode, 1, out.stderr)
+        error = json.loads(out.stdout)["error"]
+        for tag, abi in (("google_apis_ps16k", "arm64-v8a"), ("default", "x86_64")):
+            self.assertIn(f"--image 'system-images;android-36;{tag};{abi}'", error)
+        self.assertNotIn("android-35", error)
+        self.assertNotIn("sdkmanager", error)
+        manager = self.dir / "sdk" / "cmdline-tools/latest/bin/avdmanager"
+        manager.parent.mkdir(parents=True)
+        manager.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ANDROID_HOME/args\"\n")
+        manager.chmod(0o755)
+        image = "system-images;android-36;google_apis_ps16k;arm64-v8a"
+        retry = self.request("--name", "New", "--profile", "pixel_7", "--os", "36", "--image", image)
+        self.assertEqual(json.loads(retry.stdout)["status"], "created")
+        args = (self.dir / "sdk/args").read_text().splitlines()
+        self.assertEqual(args[args.index("-k") + 1], image)
+        out = self.request("--name", "New", "--profile", "pixel_7", "--os", "99")
+        self.assertIn("sdkmanager", json.loads(out.stdout)["error"])
+
 
 class Hook(Base):
     def hook(self, command):
@@ -228,6 +262,76 @@ class Hook(Base):
         self.cli("status")
         self.assertEqual(self.hook("adb -s emulator-5554 shell ls").returncode, 2)
         self.assertEqual(self.hook("emulator -avd Pixel_8_API_35").returncode, 2)
+
+    def test_compound_commands_check_each_neighbour_of_devlease(self):
+        self.cli("status")
+        run = ("devlease run --kind android --device Pixel_8_API_35 --ttl 5m -- "
+               "sh -c 'adb -s \"$DEVLEASE_SERIAL\" shell ls; echo done'")
+        for prefix in ("cd /tmp && ", "export ANDROID_HOME=/sdk && ", "pwd\n"):
+            self.assertEqual(self.hook(prefix + run).returncode, 0, prefix)
+        raw = "adb -s emulator-5554 shell ls"
+        for sep in (" && ", " || ", "; ", "\n", " | ", " & "):
+            for cmd in (run + sep + raw, raw + sep + run):
+                self.assertEqual(self.hook(cmd).returncode, 2, cmd)
+        self.assertEqual(self.hook('S=emulator-5554; adb -s "$S" shell ls').returncode, 2)
+
+    def test_mr_description_is_text_but_a_neighbouring_command_is_checked(self):
+        text = "Example: `xcrun simctl create X Y Z` and \"flutter emulators --create\""
+        mr = "glab mr create --description \"$(cat <<'BODY'\n" + text + "\nBODY\n)\""
+        for cmd in (mr, "glab mr create --description '" + text + "'"):
+            self.assertEqual(self.hook(cmd).returncode, 0, cmd)
+            self.assertEqual(self.hook(cmd + " && xcrun simctl clone X Y").returncode, 2, cmd)
+        self.assertEqual(self.hook("bash <<'SCRIPT'\nxcrun simctl create X Y Z\nSCRIPT").returncode, 2)
+        self.assertEqual(self.hook('glab mr create --description "$(xcrun simctl clone X Y)"').returncode, 2)
+
+    def test_shell_comments_end_at_newline_and_only_start_at_a_word_boundary(self):
+        self.cli("status")
+        device_command = "adb -s emulator-5554 shell ls"
+        for prefix in ("# ", "devlease status # example; ", "true;# ", "true && # "):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(self.hook(prefix + device_command).returncode, 0)
+                self.assertEqual(self.hook(prefix + "ignored\n" + device_command).returncode, 2)
+        for word in ("https://example.org/#docs", "'#'", '"#"', r"\#", r"escaped\ #", "''#"):
+            with self.subTest(word=word):
+                self.assertEqual(self.hook(f"echo {word}; {device_command}").returncode, 2)
+
+    def test_subshell_inherits_bindings_and_never_changes_its_parent(self):
+        self.cli("status")
+        use = 'adb -s "$S" shell ls'
+        for script, code in (
+                (f"S=emulator-5554; ({use})", 2),
+                (f"S=emulator-5554; (S=unused; {use})", 0),
+                (f"S=emulator-5554; (S=unused); {use}", 2),
+                (f"S=unused; (S=emulator-5554; (S=unused); {use})", 2),
+                (f"(S=emulator-5554); {use}", 0)):
+            with self.subTest(script=script):
+                self.assertEqual(self.hook(script).returncode, code)
+
+    def test_only_shell_assignments_persist_between_commands(self):
+        self.cli("status")
+        for middle, code in (("echo S=unused", 2), ("S=unused true", 2), ("S=unused", 0),
+                             ("export S=unused", 0), ("echo 'text S=unused more'", 2)):
+            with self.subTest(middle=middle):
+                self.assertEqual(self.hook(f'S=emulator-5554; {middle}; adb -s "$S" shell ls').returncode, code)
+        self.assertEqual(self.hook('S=emulator-5554; S=unused adb -s "$S" shell ls').returncode, 2)
+
+    def test_variable_assignment_copies_the_current_value(self):
+        self.cli("status")
+        for value, code in (("emulator-5554", 2), ("$S", 2), ('"${S}"', 2), ("'$S'", 0)):
+            with self.subTest(value=value):
+                script = f'S=emulator-5554; T={value}; S=unused; adb -s "$T" shell ls'
+                self.assertEqual(self.hook(script).returncode, code)
+
+    def test_probe_distinguishes_a_hook_denial_from_direct_execution(self):
+        self.acquire("--profile", "tablet", ttl="1s")
+        time.sleep(1.1)
+        blocked = self.hook("devlease hook probe")
+        self.assertEqual(blocked.returncode, 2)
+        self.assertIn("probe intercepted", blocked.stderr)
+        direct = self.cli("hook", "probe")
+        self.assertEqual(direct.returncode, 1)
+        self.assertIn("probe reached the CLI", direct.stderr)
+        self.assertEqual(self.log(), [])
 
     def test_broken_registry_lets_commands_through(self):
         (self.dir / "state").mkdir()

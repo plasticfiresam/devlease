@@ -40,6 +40,9 @@ Python 3.11 or newer, no other dependencies. macOS with Xcode (`xcrun simctl`) a
 - **Android emulators get their own ports.** The lease reports the serial (`emulator-5554`), and
   one AVD is never started twice.
 - **Release shuts the device down** (`simctl shutdown`, `adb emu kill`), also for expired leases.
+  Apps and their data persist. For a clean-install test, check the leased device for the package first.
+- **`devlease status`** shows the active lease number for `renew` and `release`, its holder and the
+  minutes and seconds left. Scripts can use `status --json`.
 - **Writes are serialised** by `BEGIN IMMEDIATE` in a SQLite file (WAL) under `~/.cache/devlease`
   (`DEVLEASE_DIR` moves it), so every checkout and agent shares one registry.
 
@@ -55,8 +58,9 @@ devlease request-device --kind android --name Pixel_9_API_36 --profile pixel_9 -
 If a matching device exists, its id is returned. Otherwise the device is created at once while the
 pool is below `max_devices_<kind>` (default 8 iOS, 4 Android) and the disk has `min_free_gb` free
 (default 20); past that the request waits for a human in the web page or
-`devlease requests approve|reject <id>`. A missing Android system image fails the request with the
-`sdkmanager` command to run: images are never downloaded for an agent.
+`devlease requests approve|reject <id>`. If the Android image is missing, the error lists installed
+images for that API to retry with `--image`. If there are none, it shows the `sdkmanager` command
+for a human to run. The registry never downloads images.
 
 ## Enforcement
 
@@ -69,11 +73,17 @@ Rules in a prompt are easy to skip, so add a hook. For Claude Code, in `~/.claud
 
 It blocks `simctl create|clone`, `avdmanager create avd` and `flutter emulators --create`, and any
 command that drives a pool device (`boot`, `install`, `launch`, `flutter run -d`, `adb -s`,
-`emulator -avd` and the like) while nobody holds a lease on it. Commands starting with `devlease`
-pass. If the registry itself is broken, the hook lets the command through. It cannot tell which
-agent holds a lease, only that one exists, and it reads the command text, so an agent that hides
-the id in a script slips past it, while a forbidden command merely mentioned in the text (for
-example in a heredoc with documentation) is taken for a call.
+`emulator -avd` and the like) while nobody holds a lease on it. The hook checks neighbouring shell
+commands separately: `cd … && devlease run …` passes and a subsequent command outside `devlease`
+is checked on its own. A literal MR description in quotes or `--description "$(cat <<'EOF' …)"`
+is treated as text. The hook inspects command text, not external scripts or the identity of the
+lease holder. If the registry itself is broken, the hook lets the command through.
+
+Codex leases devices with the same CLI; Claude Code's hook registration does not apply to Codex.
+If a project requires the hook, send `devlease hook probe` as a separate shell tool call in the
+actual runner. Confirmation is a **pre-execution refusal** containing `probe intercepted by the
+devlease PreToolUse hook`. If the command reaches the CLI it exits 1. A successful `status`
+only confirms access to the registry.
 
 ## The web page
 

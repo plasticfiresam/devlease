@@ -3,6 +3,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -133,7 +134,15 @@ class Android:
     def create(self, name, profile, api, image=""):
         arch = "arm64-v8a" if platform.machine() == "arm64" else "x86_64"
         package = image or f"system-images;android-{api};google_apis;{arch}"
-        if not (sdk_root() / package.replace(";", "/")).is_dir():
+        root = sdk_root()
+        if not (root / package.replace(";", "/")).is_dir():
+            installed = sorted(";".join(path.relative_to(root).parts)
+                               for path in (root / "system-images" / f"android-{api}").glob("*/*")
+                               if path.is_dir())
+            if installed:
+                options = " or ".join(f"--image {shlex.quote(item)}" for item in installed)
+                raise BackendError(f"system image '{package}' is not installed; "
+                                   f"retry with an installed image for API {api}: {options}")
             raise BackendError(f"system image '{package}' is not installed; "
                                f"install it with: sdkmanager \"{package}\"")
         _run([sdk_tool("cmdline-tools", "latest", "bin", "avdmanager"), "create", "avd",

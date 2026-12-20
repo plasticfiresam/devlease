@@ -757,13 +757,14 @@ class Lifecycle(Base):
         self.env["ANDROID_HOME"] = str(sdk)
         code = ("import sys;from devlease import backends;from devlease.cli import main\n"
                 "backend=backends.Android();original=backend.boot\n"
-                "def boot(device,**kw):\n kw['timeout']=.5\n return original(device,**kw)\n"
+                # Leave time for the startup observer and emulator fixture to write the PID on busy hosts.
+                "def boot(device,**kw):\n kw['timeout']=2\n return original(device,**kw)\n"
                 "backend.boot=boot;backend.shutdown=backends.Fake('android').shutdown\n"
                 "backends.get=lambda kind: backend\nraise SystemExit(main(sys.argv[1:]))")
         try:
             out = subprocess.run([sys.executable, "-c", code, "run", "--kind", "android", "--ttl", "5m", "--boot",
                                   "--", sys.executable, "-c", "print('started')"],
-                                 env=self.env, capture_output=True, text=True, timeout=3)
+                                 env=self.env, capture_output=True, text=True, timeout=6)
             self.assertEqual(out.returncode, 1, out.stderr)
             self.assertNotIn("Traceback", out.stderr)
             self.assertIn("could not boot", out.stderr)

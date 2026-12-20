@@ -118,6 +118,8 @@ class OwnedProcess:
         self.record = state_dir() / f"process-{device_id}-{uuid.uuid4().hex}.json"
         self.pipe = None
         self.process = None
+        self.outcome = None
+        self.result_fd, result_write = os.pipe()
         with self.record.with_suffix(".lock").open("a") as token:
             fcntl.flock(token, fcntl.LOCK_EX)
             self.record.write_text("{}")
@@ -127,19 +129,22 @@ class OwnedProcess:
                     self.process = subprocess.Popen(
                         [sys.executable, "-c", "import json,sys;from devlease.cli import supervise;"
                          "raise SystemExit(supervise(json.loads(sys.argv[1]),int(sys.argv[2]),"
-                         "float(sys.argv[3]),sys.argv[4],int(sys.argv[5])))",
+                         "float(sys.argv[3]),sys.argv[4],int(sys.argv[5]),int(sys.argv[6])))",
                          json.dumps(command), str(read), str(deadline), "startup" if quiet else "command",
-                         str(token.fileno())], env=env,
+                         str(token.fileno()), str(result_write)], env=env,
                         stdout=log if quiet else None, stderr=log if quiet else None,
-                        pass_fds=(read, token.fileno()) + (() if lock_fd is None else (lock_fd,)),
+                        pass_fds=(read, token.fileno(), result_write) + (() if lock_fd is None else (lock_fd,)),
                         start_new_session=True)
             except BaseException:
                 os.close(self.pipe)
                 self.pipe = None
+                os.close(self.result_fd)
+                self.result_fd = None
                 _forget_group(self.record)
                 raise
             finally:
                 os.close(read)
+                os.close(result_write)
         # No parent retains the private token when the process record becomes visible.
         try:
             self.record.write_text(json.dumps({"pgid": self.process.pid}))
@@ -194,6 +199,17 @@ class OwnedProcess:
             result = self.process.wait(timeout=2)
         except subprocess.TimeoutExpired as e:
             raise BackendError("owned supervisor has not exited; retry release") from e
+        if self.result_fd is not None:
+            try:
+                os.set_blocking(self.result_fd, False)
+                payload = os.read(self.result_fd, 2048)
+                if payload:
+                    self.outcome = json.loads(payload)
+            except (OSError, ValueError):
+                pass  # A killed/stopped supervisor supplies no reliable outcome.
+            finally:
+                os.close(self.result_fd)
+                self.result_fd = None
         _forget_group(self.record)
         return result
 

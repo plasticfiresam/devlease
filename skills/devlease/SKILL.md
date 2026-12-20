@@ -80,6 +80,41 @@ and `.lease` is the number for `renew` and `release`. Re-read the file in a fres
 an active lease by number:
 `devlease status --json | jq '.devices[] | select(.lease.id == 117 and .lease.released_at == null)'`.
 
+### History
+
+`devlease history --json` returns an array of the latest 100 leases, including active ones;
+`--limit 1..1000` selects a different count. Plain `history` prints a summary. It reads stored
+facts and checks recorded PIDs with a bounded budget; it never scans devices, reaps or cleans up.
+Leases, runs and events use one consistent SQLite read snapshot without blocking writers.
+PID liveness is observed afterwards, outside that snapshot, and may reflect a later state.
+Use `status` for current registry maintenance. Old rows are migrated additively without invented
+context/events; missing durations/context are `null`, missing liveness/outcomes are `unknown`.
+
+`holder` is a declared label, separate from `context`: this invocation's cwd, Git project root,
+available Orca worktree ID, PID/birth identity, and the first valid available session ID from
+`ORCA_SESSION_ID`, `CODEX_THREAD_ID`, `CLAUDE_SESSION_ID` (named by `session_source`). These labels
+are not ownership proof. `owner_pid` is lease-bound; `context.pid` belongs to the CLI invocation.
+`liveness`/`owner_liveness` are `alive`, `dead`, `unknown`. Never attribute unknown activity on a
+booted device to the last holder. History reports leases, not inspected device activity.
+
+`wait_seconds` measures first acquisition attempt to grant; `lease_seconds` measures grant to
+release/current read. `runtime_seconds` is confirmed outer command time, excluding queue, boot
+and cleanup. `runs` contains each nested run's context, `borrowed` flag and separate duration;
+nested intervals overlap and must not be summed. Unconfirmed/manual/legacy runtimes stay `null`.
+Lease `end_reason` stays `released`/`expired`/`holder-dead`. `runs[].reason` separately identifies
+`command-exited`, `command-signaled`, `interrupted`, `expired`, `startup-error`,
+`owner-disconnected` or `unknown`, with confirmed `exit_code`/`signal`. A child returning 124/143
+is not classified as expiry/a signal by its code. `finished_at` is the result recording time;
+runtime uses a monotonic measurement. SIGKILL may leave the exact outcome/runtime unknown.
+
+`events` records acquired/renewed, boot-completed/boot-failed, released/expired/holder-dead,
+cleanup-completed/cleanup-failed, and run-created/run-finished; `run_id` links to `runs[].id`.
+Repeated release does not duplicate lease end; each cleanup retry has its own event. No raw
+command, note, arbitrary env, stdout/stderr or backend error text enters new events/run records
+or history output. Existing status/database note and cleanup-error fields remain compatible;
+do not place secrets in labels, notes or paths. No-lease failed waits are not retained; there is
+no automatic record retention limit. History returns 0, or 2 for an invalid limit.
+
 ### Nested runs
 
 Inside an existing `run`, a compatible nested `run` reuses its parent's active lease without

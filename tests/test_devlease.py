@@ -692,11 +692,13 @@ class Lifecycle(Base):
         self.env.update(ANDROID_HOME=str(self.dir / "sdk"), PATH=str(shim) + os.pathsep + self.env.get("PATH", ""))
         for kind, program, stopped in (("ios", "xcrun", "Unable to shutdown device in current state: Shutdown"),
                                        ("android", "adb", "error: device 'emulator-5554' not found")):
-            for body, success in (("exit 0", True),
+            for case, (body, success) in enumerate((("exit 0", True),
                                   (f"printf '%s\\n' {shlex.quote(stopped)} >&2; exit 1", True),
                                   ("printf 'backend down\\n' >&2; exit 1", False),
-                                  ("exec sleep 60", False)):
+                                  ("exec sleep 60", False))):
                 with self.subTest(kind=kind, body=body):
+                    # A failed assertion must not leave a pending lease for the next case.
+                    self.env["DEVLEASE_DIR"] = str(self.dir / f"backend-{kind}-{case}")
                     executable = shim / program
                     confirm = (f"if [ \"$3\" = get-state ]; then printf '%s\\n' {shlex.quote(stopped)} >&2; exit 1; fi\n"
                                if kind == "android" and body == "exit 0" else "")
@@ -708,14 +710,18 @@ class Lifecycle(Base):
                     cls = "IOS" if kind == "ios" else "Android"
                     code = ("import sys;from devlease import backends;from devlease.cli import main\n"
                             f"backend=backends.{cls}();original=backend.shutdown\n"
-                            "def shutdown(device,**kw):\n kw['timeout']=.5\n return original(device,**kw)\n"
+                            "def shutdown(device,**kw):\n kw['timeout']=2\n return original(device,**kw)\n"
                             "backend.shutdown=shutdown;backends.get=lambda kind: backend\n"
                             "raise SystemExit(main(sys.argv[1:]))")
                     released = subprocess.run([sys.executable, "-c", code, "release", str(lease["lease"])],
-                                              env=self.env, capture_output=True, text=True, timeout=2)
+                                              env=self.env, capture_output=True, text=True, timeout=5)
                     self.assertEqual(released.returncode, 0 if success else 1, released.stderr)
                     self.assertEqual(json.loads(released.stdout)["cleanup_pending"], not success)
-                    # The normal fake backend supplies recovery before the next case.
+                    if body == "exec sleep 60":
+                        self.assertIn("timed out", released.stderr)
+                    elif not success:
+                        self.assertIn("backend down", released.stderr)
+                    # Still verify that the normal fake backend can recover a failed shutdown.
                     self.assertEqual(self.cli("release", str(lease["lease"])).returncode, 0)
 
     def test_android_kill_acknowledgement_is_not_shutdown_confirmation(self):
@@ -1060,6 +1066,265 @@ class Lifecycle(Base):
         other.communicate(timeout=2)
         self.assertEqual(self.cli("release", str(lease["lease"])).returncode, 0)
         self.assertEqual(self.log(), ["boot UDID-PAD", "shutdown UDID-PAD"])
+
+
+class History(Base):
+    def test_history_snapshot_allows_release_between_reads_and_checks_pid_afterwards(self):
+        lease = self.acquire("--device", "UDID-PAD", "--pid", str(os.getpid()))
+        # A trace callback pauses the reader exactly before its second table read.
+        # The writer must finish while that reader still holds its WAL snapshot.
+        code = (
+            "import subprocess,sys;from devlease import cli,pool\n"
+            "original=cli.connect;connections=[];releases=[]\n"
+            "def connect():\n"
+            " con=original();connections.append(con)\n"
+            " def trace(sql):\n"
+            "  if sql.startswith('SELECT * FROM lease_runs') and not releases:\n"
+            f"   result=subprocess.run([sys.executable,'-m','devlease','release','{lease['lease']}',"
+            "'--keep-booted'],capture_output=True,text=True,timeout=5)\n"
+            "   releases.append(result)\n"
+            " con.set_trace_callback(trace)\n"
+            " return con\n"
+            "cli.connect=connect;original_alive=pool.alive\n"
+            "def alive(*args,**kw):\n"
+            " assert not connections[0].in_transaction,'PID checked inside read snapshot'\n"
+            " return original_alive(*args,**kw)\n"
+            "pool.alive=alive\n"
+            "try:\n"
+            " result=cli.main(['history','--json'])\n"
+            " assert len(releases)==1,'concurrent release was not triggered'\n"
+            " assert releases[0].returncode==0,releases[0].stderr\n"
+            " raise SystemExit(result)\n"
+            "finally:\n"
+            " for con in connections:con.close()\n")
+        out = subprocess.run([sys.executable, "-c", code], env=self.env,
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        record = json.loads(out.stdout)[0]
+        self.assertIsNone(record["released_at"])
+        self.assertIsNone(record["end_reason"])
+        self.assertEqual([e["event"] for e in record["events"]], ["acquired"])
+        current = self.history()[0]
+        self.assertIsNotNone(current["released_at"])
+        self.assertEqual(current["end_reason"], "released")
+        self.assertEqual([e["event"] for e in current["events"]], ["acquired", "released"])
+
+    def history(self):
+        out = self.cli("history", "--json")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_release_history_separates_declared_holder_and_launch_context(self):
+        self.env["ORCA_SESSION_ID"] = "history-fixture-session"
+        lease = self.acquire("--device", "UDID-PAD", "--note", "PRIVATE-NOTE")
+        self.cli("renew", str(lease["lease"]), "--ttl", "2m")
+        self.cli("release", str(lease["lease"]), "--keep-booted")
+        self.cli("release", str(lease["lease"]))
+        record = self.history()[0]
+        self.assertEqual(record["id"], lease["lease"])
+        self.assertEqual(record["holder"], "test")
+        self.assertEqual(record["end_reason"], "released")
+        self.assertEqual(record["context"]["cwd"], str(ROOT))
+        self.assertEqual(record["context"]["project"], str(ROOT))
+        self.assertEqual(record["context"]["session_id"], "history-fixture-session")
+        self.assertEqual(record["context"]["session_source"], "ORCA_SESSION_ID")
+        self.assertIsInstance(record["context"]["pid"], int)
+        self.assertEqual(record["context"]["liveness"], "dead")
+        self.assertIsNone(record["owner_pid"])
+        self.assertEqual(record["owner_liveness"], "unknown")
+        self.assertGreaterEqual(record["wait_seconds"], 0)
+        self.assertIsNone(record["runtime_seconds"])
+        self.assertGreater(record["lease_seconds"], 0)
+        self.assertEqual([e["event"] for e in record["events"]],
+                         ["acquired", "renewed", "released"])
+        self.assertEqual(record["events"][-1]["shutdown"], False)
+        self.assertNotIn("PRIVATE-NOTE", json.dumps(record))
+        text = self.cli("history")
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertIn(f"#{lease['lease']}", text.stdout)
+
+    def test_run_history_distinguishes_child_codes_from_registry_expiry(self):
+        for code in (0, 7, 75, 124, 143):
+            with self.subTest(code=code):
+                out = self.cli("run", "--kind", "ios", "--ttl", "3s", "--",
+                               sys.executable, "-c", f"import time;time.sleep(.12);raise SystemExit({code})")
+                self.assertEqual(out.returncode, code, out.stderr)
+                record = self.history()[0]
+                run = record["runs"][0]
+                self.assertEqual(run["reason"], "command-exited")
+                self.assertEqual(run["exit_code"], code)
+                self.assertIsNone(run["signal"])
+                self.assertGreaterEqual(record["runtime_seconds"], .12)
+                self.assertLess(record["wait_seconds"], record["runtime_seconds"])
+        out = self.cli("run", "--kind", "ios", "--ttl", ".3s", "--",
+                       sys.executable, "-c", "import time;time.sleep(10)", timeout=4)
+        self.assertEqual(out.returncode, 124, out.stderr)
+        self.assertEqual(self.history()[0]["runs"][0]["reason"], "expired")
+        out = self.cli("run", "--kind", "ios", "--ttl", "3s", "--", "/missing-history-command")
+        self.assertEqual(out.returncode, 127, out.stderr)
+        run = self.history()[0]["runs"][0]
+        self.assertEqual(run["reason"], "startup-error")
+        self.assertIsNone(run["runtime_seconds"])
+
+    def test_events_and_history_never_store_command_environment_or_output(self):
+        secret = "SENSITIVE-HISTORY-MARKER"
+        self.env["PRIVATE_API_KEY"] = secret
+        out = self.cli("run", "--kind", "ios", "--ttl", "3s", "--note", secret, "--",
+                       sys.executable, "-c", f"print({secret!r});raise SystemExit(7)")
+        self.assertEqual(out.returncode, 7, out.stderr)
+        self.assertIn(secret, out.stdout)
+        self.assertNotIn(secret, json.dumps(self.history()))
+        with contextlib.closing(sqlite3.connect(Path(self.env["DEVLEASE_DIR"]) / "devlease.db")) as con:
+            for table in ("lease_events", "lease_runs"):
+                self.assertNotIn(secret, repr(con.execute(f"SELECT * FROM {table}").fetchall()))
+
+    def test_nested_run_records_its_own_context_and_runtime_without_ending_parent(self):
+        nested = [sys.executable, "-m", "devlease", "run", "--kind", "ios", "--ttl", "2s", "--",
+                  sys.executable, "-c", "import time;time.sleep(.1);raise SystemExit(7)"]
+        command = ("import os,subprocess;os.environ['DEVLEASE_HOLDER']='nested-label';"
+                   "os.environ['ORCA_SESSION_ID']='nested-session';"
+                   f"subprocess.run({nested!r},check=False)")
+        out = self.cli("run", "--kind", "ios", "--ttl", "3s", "--", sys.executable, "-c", command)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        records = self.history()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["holder"], "test")
+        outer, inner = records[0]["runs"]
+        self.assertFalse(outer["borrowed"])
+        self.assertTrue(inner["borrowed"])
+        self.assertEqual(inner["context"]["session_id"], "nested-session")
+        self.assertEqual(inner["exit_code"], 7)
+        self.assertLess(inner["runtime_seconds"], outer["runtime_seconds"])
+        self.assertEqual([e["event"] for e in records[0]["events"]].count("released"), 1)
+
+    def test_wait_duration_is_separate_from_runtime(self):
+        lease = self.acquire("--device", "UDID-PAD")
+        waiter = self.popen("run", "--kind", "ios", "--device", "UDID-PAD", "--ttl", "3s",
+                            "--wait", "3s", "--", sys.executable, "-c", "import time;time.sleep(.1)")
+        self.addCleanup(Lifecycle.stop_process, self, waiter)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            state = json.loads(self.cli("status", "--json").stdout)
+            if state["waiters"]:
+                break
+        else:
+            self.fail("run never joined the queue")
+        time.sleep(.4)
+        self.cli("release", str(lease["lease"]))
+        _, err = waiter.communicate(timeout=5)
+        self.assertEqual(waiter.returncode, 0, err)
+        record = self.history()[0]
+        self.assertGreaterEqual(record["wait_seconds"], .4)
+        self.assertLess(record["runtime_seconds"], record["wait_seconds"])
+
+    def test_expiry_death_and_cleanup_events_are_idempotent_and_sanitized(self):
+        lease = self.acquire("--device", "UDID-PAD", ttl=".1s")
+        time.sleep(.15)
+        self.cli("status", "--json")
+        self.cli("status", "--json")
+        record = self.history()[0]
+        self.assertEqual(record["end_reason"], "expired")
+        self.assertEqual([e["event"] for e in record["events"]],
+                         ["acquired", "expired", "cleanup-completed"])
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        self.acquire("--device", "UDID-PAD", "--pid", str(dead.pid))
+        self.cli("status", "--json")
+        self.assertEqual(self.history()[0]["end_reason"], "holder-dead")
+        manual = self.acquire("--device", "UDID-PAD")
+        code = ("import sys;from devlease import backends;from devlease.cli import main;"
+                "backends.Fake.shutdown=lambda *a,**kw:(_ for _ in ()).throw("
+                "backends.BackendError('PRIVATE-BACKEND-OUTPUT'));raise SystemExit(main(sys.argv[1:]))")
+        out = subprocess.run([sys.executable, "-c", code, "release", str(manual["lease"])],
+                             env=self.env, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        record = self.history()[0]
+        self.assertTrue(record["cleanup_pending"])
+        self.assertEqual(record["events"][-1]["event"], "cleanup-failed")
+        self.assertNotIn("PRIVATE-BACKEND-OUTPUT", json.dumps(record))
+        self.cli("release", str(manual["lease"]))
+        self.assertEqual(self.history()[0]["events"][-1]["event"], "cleanup-completed")
+
+    def test_signal_and_hard_death_are_observations_not_inferred_exit_codes(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGKILL):
+            with self.subTest(signal=sig):
+                ready = self.dir / f"history-ready-{sig}"
+                run = self.popen("run", "--kind", "ios", "--device", "UDID-PAD", "--ttl", "5s", "--",
+                                 sys.executable, "-c", "import time;from pathlib import Path;"
+                                 f"Path({str(ready)!r}).touch();time.sleep(20)")
+                self.addCleanup(Lifecycle.stop_process, self, run)
+                Lifecycle.wait_file(self, ready, run)
+                os.kill(run.pid, sig)
+                _, err = run.communicate(timeout=5)
+                self.cli("status", "--json")
+                record = self.history()[0]
+                detail = record["runs"][0]
+                if sig == signal.SIGKILL:
+                    self.assertEqual(record["end_reason"], "holder-dead")
+                    self.assertIsNone(detail["runtime_seconds"])
+                    self.assertIsNone(detail["exit_code"])
+                    self.assertEqual(detail["reason"], "unknown")
+                else:
+                    self.assertEqual(run.returncode, 128 + sig, err)
+                    self.assertEqual(detail["reason"], "interrupted")
+                    self.assertEqual(detail["signal"], sig)
+
+    def test_old_database_history_keeps_unknown_facts_and_does_not_inspect_devices(self):
+        state = Path(self.env["DEVLEASE_DIR"])
+        state.mkdir()
+        with contextlib.closing(sqlite3.connect(state / "devlease.db")) as con:
+            con.executescript("""
+                CREATE TABLE devices(id INTEGER PRIMARY KEY, kind TEXT, native_id TEXT, name TEXT,
+                  profile TEXT, os TEXT, port INTEGER, present INTEGER DEFAULT 1, UNIQUE(kind,native_id));
+                CREATE TABLE leases(id INTEGER PRIMARY KEY, device_id INTEGER, holder TEXT, pid INTEGER,
+                  note TEXT DEFAULT '', acquired_at REAL, expires_at REAL, released_at REAL, end_reason TEXT);
+                INSERT INTO devices VALUES(1,'ios','OLD','Old device','phone','27',NULL,1);
+                INSERT INTO leases VALUES(1,1,'last-label',NULL,'PRIVATE-OLD-NOTE',100,200,150,'released');
+                INSERT INTO leases VALUES(2,1,'legacy-active',NULL,'',100,99999999999,NULL,NULL);
+            """)
+        self.fake.write_text("invalid JSON must never be read by history")
+        before = self.log()
+        records = self.history()
+        old = records[1]
+        self.assertIsNone(old["context"])
+        self.assertIsNone(old["wait_seconds"])
+        self.assertIsNone(old["runtime_seconds"])
+        self.assertEqual(old["owner_liveness"], "unknown")
+        self.assertEqual(old["lease_seconds"], 50)
+        self.assertEqual(old["events"], [])
+        self.assertNotIn("PRIVATE-OLD-NOTE", json.dumps(records))
+        self.assertEqual(self.log(), before)
+        self.assertIsNone(records[0]["end_reason"])
+        self.assertEqual(self.history()[1], old)
+        limited = self.cli("history", "--json", "--limit", "1")
+        self.assertEqual(len(json.loads(limited.stdout)), 1)
+        self.assertEqual(self.cli("history", "--limit", "0").returncode, 2)
+
+    def test_boot_error_has_a_safe_event_and_does_not_claim_command_runtime(self):
+        code = ("import sys;from devlease import backends;from devlease.cli import main;"
+                "backends.Fake.boot=lambda *a,**kw:(_ for _ in ()).throw("
+                "backends.BackendError('PRIVATE-BOOT-OUTPUT'));raise SystemExit(main(sys.argv[1:]))")
+        for action in ("acquire", "run"):
+            args = [action, "--kind", "ios", "--ttl", "3s", "--boot"]
+            if action == "run":
+                args += ["--", sys.executable, "-c", "raise SystemExit(99)"]
+            out = subprocess.run([sys.executable, "-c", code, *args], env=self.env,
+                                 capture_output=True, text=True)
+            self.assertEqual(out.returncode, 1, out.stderr)
+            record = self.history()[0]
+            self.assertIn("boot-failed", [e["event"] for e in record["events"]])
+            self.assertIsNone(record["runtime_seconds"])
+            self.assertNotIn("PRIVATE-BOOT-OUTPUT", json.dumps(record))
+            if action == "run":
+                self.assertEqual(record["runs"][0]["reason"], "startup-error")
+
+    def test_child_signal_is_distinct_from_a_command_returning_128_plus_signal(self):
+        out = self.cli("run", "--kind", "ios", "--ttl", "3s", "--", sys.executable, "-c",
+                       "import os,signal;os.kill(os.getpid(),signal.SIGTERM)")
+        self.assertEqual(out.returncode, 143, out.stderr)
+        run = self.history()[0]["runs"][0]
+        self.assertEqual(run["reason"], "command-signaled")
+        self.assertEqual(run["signal"], signal.SIGTERM)
 
 
 class Requests(Base):

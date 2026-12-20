@@ -1,6 +1,7 @@
 """The registry rules: who may hold which device, for how long, in what order."""
 import contextlib
 import fcntl
+import json
 import math
 import os
 import re
@@ -9,11 +10,112 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import backends
 from .db import cfg, state_dir, tx
 
 KINDS = ("ios", "android")
+
+
+def launch_context():
+    """Snapshot only this invocation; labels and environment are not ownership proof."""
+    cwd = Path.cwd()
+    project = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), None)
+    info = process_info(os.getpid())
+    context = {"cwd": str(cwd), "project": str(project) if project else None,
+               "worktree": None, "session_id": None, "session_source": None,
+               "pid": os.getpid(), "pid_start": info[1] if info else None}
+    for key in ("ORCA_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_SESSION_ID"):
+        value = os.environ.get(key, "")
+        if re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", value):
+            context.update(session_id=value, session_source=key)
+            break
+    value = os.environ.get("ORCA_WORKTREE_ID", "")
+    if value and len(value) <= 1024 and all(c.isprintable() for c in value):
+        context["worktree"] = value
+    return context
+
+
+def event(con, lease_id, name, *, at=None, shutdown=None, run_id=None):
+    """Structured lifecycle facts only; never accept command text, notes or output."""
+    con.execute("INSERT INTO lease_events(lease_id, at, event, shutdown, run_id) VALUES(?,?,?,?,?)",
+                (lease_id, time.time() if at is None else at, name, shutdown, run_id))
+
+
+def run_created(con, lease_id, borrowed):
+    context = json.dumps(launch_context())
+    with tx(con):
+        run_id = con.execute(
+            "INSERT INTO lease_runs(lease_id, borrowed, context, created_at) VALUES(?,?,?,?)",
+            (lease_id, int(borrowed), context, time.time())).lastrowid
+        event(con, lease_id, "run-created", run_id=run_id)
+    return run_id
+
+
+def run_finished(con, run_id, outcome):
+    if outcome is None:
+        outcome = {"reason": "unknown", "exit_code": None, "signal": None,
+                   "runtime_seconds": None, "started_at": None}
+    with tx(con):
+        row = con.execute("SELECT lease_id, finished_at FROM lease_runs WHERE id=?", (run_id,)).fetchone()
+        if row["finished_at"] is None:
+            con.execute("UPDATE lease_runs SET started_at=?, finished_at=?, runtime_seconds=?, reason=?, "
+                        "exit_code=?, signal=? WHERE id=?",
+                        (outcome["started_at"], time.time(), outcome["runtime_seconds"], outcome["reason"],
+                         outcome["exit_code"], outcome["signal"], run_id))
+            event(con, row["lease_id"], "run-finished", run_id=run_id)
+
+
+def history(con, limit=100):
+    """Read stored facts without syncing devices, reaping leases or attempting cleanup."""
+    # A deferred read transaction keeps all tables at one WAL snapshot without
+    # reserving the writer lock. Finish it before the slower OS observations.
+    con.execute("BEGIN")
+    try:
+        leases = con.execute(
+            "SELECT l.*, d.name, d.kind, d.native_id FROM leases l JOIN devices d ON d.id=l.device_id "
+            "ORDER BY l.id DESC LIMIT ?", (limit,)).fetchall()
+        stored = []
+        for row in leases:
+            runs = con.execute("SELECT * FROM lease_runs WHERE lease_id=? ORDER BY id", (row["id"],)).fetchall()
+            events = con.execute(
+                "SELECT id, at, event, shutdown, run_id FROM lease_events WHERE lease_id=? ORDER BY id",
+                (row["id"],)).fetchall()
+            stored.append((row, runs, events))
+    finally:
+        con.execute("ROLLBACK")
+    now, deadline = time.time(), time.monotonic() + 1
+    records = []
+    def liveness(pid, start):
+        remaining = deadline - time.monotonic()
+        value = alive(pid, start, timeout=min(.2, remaining)) if pid and remaining > 0 else None
+        return {True: "alive", False: "dead", None: "unknown"}[value]
+    for row, stored_runs, stored_events in stored:
+        context = json.loads(row["context"]) if row["context"] else None
+        if context:
+            context["liveness"] = liveness(context["pid"], context["pid_start"])
+        runs = []
+        for r in stored_runs:
+            run = dict(r)
+            run["context"] = json.loads(run["context"])
+            run["context"]["liveness"] = liveness(run["context"]["pid"], run["context"]["pid_start"])
+            run["borrowed"] = bool(run["borrowed"])
+            run["reason"] = run["reason"] or "unknown"
+            runs.append(run)
+        records.append({"id": row["id"], "holder": row["holder"], "name": row["name"],
+                        "kind": row["kind"], "native_id": row["native_id"],
+                        "acquired_at": row["acquired_at"], "expires_at": row["expires_at"],
+                        "released_at": row["released_at"], "end_reason": row["end_reason"],
+                        "wait_seconds": row["wait_seconds"],
+                        "runtime_seconds": next((r["runtime_seconds"] for r in runs if not r["borrowed"]), None),
+                        "runs": runs,
+                        "lease_seconds": max(0, (row["released_at"] or now) - row["acquired_at"]),
+                        "context": context, "owner_pid": row["pid"],
+                        "owner_liveness": liveness(row["pid"], row["pid_start"]),
+                        "cleanup_pending": bool(row["cleanup_pending"]),
+                        "events": [dict(e) for e in stored_events]})
+    return records
 
 
 class NoMatch(Exception):
@@ -173,6 +275,7 @@ def reap(con, now: float, liveness) -> list:
         if reason:
             con.execute("UPDATE leases SET released_at=?, end_reason=?, cleanup_pending=1 WHERE id=?",
                         (now, reason, lease["id"]))
+            event(con, lease["id"], reason, at=now)
             ended.append(lease)
     for w in con.execute("SELECT id, pid FROM waiters").fetchall():
         if liveness.get(("waiter", w["id"], w["pid"])) is False:
@@ -240,6 +343,7 @@ def shutdown_all(con, ended=None, *, timeout=30, spec=None) -> set:
             with tx(con):
                 con.execute("UPDATE leases SET cleanup_pending=?, cleanup_error=? WHERE id=? AND cleanup_pending=1",
                             (int(error is not None), error, lease["id"]))
+                event(con, lease["id"], "cleanup-failed" if error else "cleanup-completed")
             if error:
                 print(f"devlease: CLEANUP_PENDING: lease {lease['id']}, {lease['native_id']}: {error}. "
                       f"Fix the backend, then retry: devlease release {lease['id']}; "
@@ -252,7 +356,7 @@ def _spec_of(w) -> Spec:
 
 
 def attempt(con, waiter_id, spec: Spec, ttl: float, holder: str, pid: int | None, note: str,
-            *, run_owner=False):
+            *, run_owner=False, context=None, wait_started=None):
     """One try to take a device. Returns (lease row | None, waiter id, ended leases)."""
     liveness = holder_states(con)
     identity = process_info(pid) if pid else None
@@ -282,10 +386,13 @@ def attempt(con, waiter_id, spec: Spec, ttl: float, holder: str, pid: int | None
                     if backends.owned_busy(d["id"]):
                         continue
                     lease_id = con.execute(
-                        "INSERT INTO leases(device_id, holder, pid, note, acquired_at, expires_at, pid_start, run_owner) "
-                        "VALUES(?,?,?,?,?,?,?,?)",
+                        "INSERT INTO leases(device_id, holder, pid, note, acquired_at, expires_at, pid_start, run_owner, "
+                        "wait_seconds, context) VALUES(?,?,?,?,?,?,?,?,?,?)",
                         (d["id"], holder, pid, note, now, now + ttl,
-                         identity[1] if identity else None, int(run_owner))).lastrowid
+                         identity[1] if identity else None, int(run_owner),
+                         max(0, time.monotonic() - wait_started) if wait_started is not None else None,
+                         json.dumps(context) if context else None)).lastrowid
+                    event(con, lease_id, "acquired", at=now)
                     con.execute("DELETE FROM waiters WHERE id=?", (waiter_id,))
                     return lease_view(con, lease_id), waiter_id, ended
         return None, waiter_id, ended
@@ -331,6 +438,7 @@ def renew(con, lease_id: int, ttl: float) -> dict:
         valid = row and row["released_at"] is None
         if valid:
             con.execute("UPDATE leases SET expires_at=? WHERE id=?", (now + ttl, lease_id))
+            event(con, lease_id, "renewed", at=now)
     if not valid:
         raise BadRequest(f"lease {lease_id} is not active (expired or released)")
     return lease_view(con, lease_id)
@@ -348,6 +456,7 @@ def release(con, lease_id: int, shutdown=True) -> dict:
                         "cleanup_shutdown=? WHERE id=?",
                         (now, int(shutdown or bool(backends.owned_groups(row["device_id"]))),
                          int(shutdown), lease_id))
+            event(con, lease_id, "released", at=now, shutdown=shutdown)
         elif not shutdown and row["cleanup_pending"]:
             raise BadRequest("cleanup already started; --keep-booted cannot cancel it")
     shutdown_all(con, [row])

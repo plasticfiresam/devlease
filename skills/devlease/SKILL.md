@@ -9,11 +9,27 @@ Claude Code and Codex use the same `devlease` CLI and machine-wide queue. A leas
 holder exclusive use. Automatic command checks are separate: Claude Code can register the
 `PreToolUse` hook for Bash; that registration does not cover Codex or another runner.
 
-If the project requires a hook, send **`devlease hook probe` as a separate shell tool call in the
-runner you will use**. Look for a tool refusal containing `probe intercepted by the devlease
-PreToolUse hook`. If the probe reaches the CLI (exit 1), is unknown, or gets any other result,
-report the unverified guard and continue with work that needs no device. `status` checks the
-registry; calling `hook pretool` yourself only tests the handler.
+## First: verify the guard
+
+If the project requires a hook, send this command **as a separate shell tool call in the runner
+you will use**, before acquiring a lease. Do not combine it with acquisition using `&&` or `;`:
+
+```sh
+devlease hook probe
+```
+
+`GUARD_VERIFIED` is an **expected pre-execution refusal**, containing the exact text
+`probe intercepted by the devlease PreToolUse hook`. The hook exits 2 to refuse the probe;
+this is the signal to proceed to acquisition in the next tool call. It does not lease a device.
+`GUARD_NOT_VERIFIED` means the probe reached the CLI (exit 1): **stop device work**, report it,
+and ask for the hook to be connected to this runner. An unknown command, a different refusal,
+success, or any result without the expected interception is also unverified: stop device work.
+Continue independent work that needs no device. Do not bypass the guard or change its settings.
+`status` checks the registry; calling `hook pretool` yourself only tests the handler, not runner
+integration. Claude Code's registration alone does not verify Codex or another runner.
+
+The order is: separate probe call → acquire with `--boot` → device work → release.
+`run --boot` combines the last three steps and releases automatically.
 
 ## Rules
 
@@ -68,7 +84,30 @@ Selectors: `--profile phone|tablet|<part of the name>`, `--os 27.0` (iOS) or `--
 
 Exit codes: `0` ok, `2` bad arguments (for example ttl above the cap), `3` no device in the pool
 fits, `4` a creation request waits for a human, `75` no device became free in `--wait`.
-`run` returns the child command's code, or `124` if the lease runs out.
+Hook refusals also exit `2`; direct CLI execution of `hook probe` exits `1`.
+`run` returns the child command's code, or `124` if the lease runs out. The child can itself
+return `75` or `124`: do not classify these by code alone. A registry wait timeout reports
+`devlease: no <kind> device became free in <wait>` before starting the child. Registry lease
+expiry reports `devlease: lease <number> ran out, stopping the command`. Use stderr and execution
+context to identify the source; if the child prints similar diagnostics, the code alone still
+does not establish the source.
+
+## Decide from the result
+
+| Result | Next step |
+| --- | --- |
+| `GUARD_VERIFIED` with the exact interception text, refused before execution | Expected; acquire a lease in the next call, then do device work and release. |
+| `GUARD_NOT_VERIFIED` / CLI exit 1 | Stop device work, report the missing runner hook, then repeat the separate probe after it is connected. |
+| Unknown probe, unknown refusal, success, or missing interception text | Guard unverified; stop device work and report the full diagnostic. |
+| `DEVICE_NOT_LEASED` | Acquire before retrying. When unambiguous, the hint uses the real kind and native id (also for Android serials), includes `--boot`, and quotes shell arguments. Otherwise use `devlease status --json` and choose an unambiguous target; control characters or colliding selectors get no generated lease command. |
+| `DIRECT_CREATION_FORBIDDEN` | Use `devlease status --json`; if none fits, consult `devlease request-device --help` and request the required kind, name, profile and OS with a reason. |
+| `waiting` on stderr | Acquisition is queued; let that call wait. Do not poll, create a device, or use someone else's lease. |
+| `75` with the registry wait-timeout diagnostic | No lease was acquired; report the timeout. A retry or another compatible selector must respect the queue. |
+| `124` with the registry lease-expiry diagnostic from `run` | The command was stopped and the lease released; report expiry, then acquire again for further device work. |
+| Child exit `75` or `124` without a registry timeout diagnostic | Handle the child failure using its output; `run` releases the lease. |
+| `3` / no matching pool device | Inspect `status --json`, then use `request-device` if needed. |
+| `4` / creation `pending` | Report the request; a human decides. Continue independent work. |
+| Other failure or unclear diagnostic source | Report it and inspect the output before retrying device work. |
 
 ## A device that is not in the pool
 

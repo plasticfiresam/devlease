@@ -1,6 +1,7 @@
 """PreToolUse hook: agents may not create devices or use a pool device without a lease."""
 import json
 import re
+import shlex
 import sys
 import time
 
@@ -12,8 +13,6 @@ CREATE = [
 # Words that mean the command drives a device; list, shutdown and delete stay allowed.
 USES = re.compile(r"(?<![\w-])(boot|install|uninstall|launch|spawn|terminate|openurl|push|pull|erase|privacy|"
                   r"run|test|attach|-avd|-destination|--device-id|-d|-s|shell|logcat)(?![\w-])")
-HELP = ("Ask for a lease instead: devlease acquire --kind ios|android --ttl 20m --note \"<task>\"; "
-        "need a device that is not in the pool: devlease request-device. See the devlease skill.")
 
 # Literal arguments to an MR/PR text option. A quoted heredoc delimiter disables expansion
 # inside the document; an ordinary "$(command)" argument must still be checked.
@@ -69,28 +68,58 @@ def record_assignments(words, variables):
         variables[name] = variables.get(ref[1] or ref[2], "") if ref else value
 
 
-def check_command(words, variables, active_ids, pool_ids):
+def device_names(device):
+    return {device["native_id"], device["name"]} | (
+        {f"emulator-{device['port']}"} if device["port"] else set())
+
+
+def unleased_message(idle, devices):
+    """Use registry metadata for advice without changing which commands are denied."""
+    candidates = [d for d in devices if device_names(d) & idle]
+    if len(candidates) == 1:
+        device = candidates[0]
+        native_id, kind = device["native_id"], device["kind"]
+        reason = (f"DEVICE_NOT_LEASED: {kind} device {json.dumps(device['name'])} "
+                  f"(id {json.dumps(native_id)}) is not leased by anyone.")
+        # An id may also be another device's name. Do not silently lease that device.
+        matches = [d for d in devices if d["kind"] == kind
+                   and native_id in (d["native_id"], d["name"])]
+        if len(matches) == 1 and not any(ord(c) < 32 or ord(c) == 127 for c in native_id):
+            hint = shlex.join(["devlease", "acquire", "--kind", kind, f"--device={native_id}",
+                               "--ttl", "20m", "--boot", "--note", "device work"])
+            return f"{reason} Acquire it before retrying the device command.\nNext: {hint}"
+    else:
+        reason = (f"DEVICE_NOT_LEASED: unleased device references {json.dumps(sorted(idle))}; "
+                  "the target is ambiguous.")
+    return (f"{reason} Inspect the registry, choose an unambiguous kind and device, then acquire "
+            "with --ttl and --boot before retrying.\nNext: devlease status --json")
+
+
+def check_command(words, variables, active_ids, pool_ids, devices):
     part = " ".join(words)
     if re.match(r"(?:\S*/)?devlease(?:\s|$)", part):
         return None
     for pattern, label in CREATE:
         if re.search(pattern, part):
-            return f"`{label}` is not allowed: devices are created only through the pool. {HELP}"
+            return (f"DIRECT_CREATION_FORBIDDEN: `{label}` is not allowed: "
+                    "devices are created only through the pool. Inspect existing devices with "
+                    "devlease status --json; if none fits, use devlease request-device --help "
+                    "and supply --kind, --name, --profile, --os and --reason.")
     if USES.search(part):
         tokens = set(re.findall(r"[\w.:\-]+", part))
         tokens.update(variables.get(ref[1] or ref[2]) for ref in VARIABLE.finditer(part))
         idle = (tokens & pool_ids) - active_ids
         if idle:
-            return f"{sorted(idle)[0]} is not leased by anyone. {HELP}"
+            return unleased_message(idle, devices)
     return None
 
 
-def check(command: str, active_ids: set, pool_ids: set) -> str | None:
+def check(command: str, active_ids: set, pool_ids: set, devices=()) -> str | None:
     """Return the reason to block the command, or None."""
     scopes = [{}]
     for words, separator in shell_commands(command):
         if words:
-            reason = check_command(words, scopes[-1], active_ids, pool_ids)
+            reason = check_command(words, scopes[-1], active_ids, pool_ids, devices)
             if reason:
                 return reason
             record_assignments(words, scopes[-1])
@@ -113,20 +142,23 @@ def main() -> int:
         from .db import connect, tx
         con = connect()
         if re.fullmatch(r"(?:\S*/)?devlease\s+hook\s+probe", command.strip()):
-            print("devlease: probe intercepted by the devlease PreToolUse hook", file=sys.stderr)
+            print("devlease: GUARD_VERIFIED: probe intercepted by the devlease PreToolUse hook. "
+                  "This is the expected probe refusal; next: acquire a lease with --boot, "
+                  "then do device work and release the lease.", file=sys.stderr)
             return 2
         with tx(con):
             ended = pool.reap(con, time.time())
         pool.shutdown_all(ended)
         active, known = set(), set()
-        for d in con.execute("SELECT d.id, d.native_id, d.name, d.kind, d.port, "
+        devices = con.execute("SELECT d.id, d.native_id, d.name, d.kind, d.port, "
                              "(SELECT 1 FROM leases l WHERE l.device_id=d.id AND l.released_at IS NULL) AS leased "
-                             "FROM devices d WHERE d.present=1"):
-            names = {d["native_id"], d["name"]} | ({f"emulator-{d['port']}"} if d["port"] else set())
+                             "FROM devices d WHERE d.present=1").fetchall()
+        for d in devices:
+            names = device_names(d)
             known |= names
             if d["leased"]:
                 active |= names
-        reason = check(command, active, known)
+        reason = check(command, active, known, devices)
     except Exception:
         return 0  # a broken registry must not stop every command
     if reason:

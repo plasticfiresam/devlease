@@ -1,6 +1,7 @@
 """Run the real CLI, hook and web service against a fake device list in a temp directory."""
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -160,6 +161,24 @@ class Leasing(Base):
         self.assertEqual(out.returncode, 124)
         self.assertIn("ran out", out.stderr)
 
+    def test_run_preserves_child_75_and_124_without_registry_timeout_diagnostics(self):
+        for code in (75, 124):
+            with self.subTest(code=code):
+                out = self.cli("run", "--kind", "ios", "--ttl", "5m", "--",
+                               sys.executable, "-c", f"raise SystemExit({code})")
+                self.assertEqual(out.returncode, code)
+                self.assertEqual(out.stderr, "")
+                states = json.loads(self.cli("status", "--json").stdout)["devices"]
+                self.assertTrue(all(d["lease"] is None for d in states))
+
+    def test_run_wait_timeout_does_not_start_the_child(self):
+        self.acquire("--profile", "tablet")
+        out = self.cli("run", "--kind", "ios", "--profile", "tablet", "--ttl", "5m",
+                       "--wait", "0s", "--", sys.executable, "-c", "print('child started')")
+        self.assertEqual(out.returncode, 75)
+        self.assertIn("devlease: no ios device became free in 0s", out.stderr)
+        self.assertEqual(out.stdout, "")
+
     def test_killed_waiter_does_not_hold_up_the_queue(self):
         a = self.acquire("--profile", "tablet")
         w = self.popen("acquire", "--kind", "ios", "--ttl", "5m", "--profile", "tablet", "--wait", "60s")
@@ -242,6 +261,114 @@ class Hook(Base):
             out = self.hook(cmd)
             self.assertEqual(out.returncode, 2, cmd)
             self.assertIn("devlease", out.stderr)
+
+    def test_creation_denial_explains_the_safe_next_steps(self):
+        for cmd in ("xcrun simctl create X Y Z", "xcrun simctl clone X Y",
+                    "avdmanager create avd -n x -k y", "flutter emulators --create"):
+            with self.subTest(cmd=cmd):
+                out = self.hook(cmd)
+                self.assertEqual(out.returncode, 2)
+                self.assertIn("DIRECT_CREATION_FORBIDDEN", out.stderr)
+                self.assertIn("devlease status --json", out.stderr)
+                self.assertIn("devlease request-device --help", out.stderr)
+                self.assertNotIn("ios|android", out.stderr)
+        self.assertEqual(self.cli("request-device", "--help").returncode, 0)
+        self.assertEqual(self.log(), [])
+
+    def assert_acquire_hint_works(self, command, kind, native_id):
+        blocked = self.hook(command)
+        self.assertEqual(blocked.returncode, 2, blocked.stderr)
+        self.assertIn("DEVICE_NOT_LEASED", blocked.stderr)
+        self.assertIn(kind, blocked.stderr)
+        self.assertIn(json.dumps(native_id), blocked.stderr)
+        hint = blocked.stderr.split("\nNext: ", 1)[1].rstrip("\n")
+        args = shlex.split(hint)
+        self.assertEqual(args[:2], ["devlease", "acquire"])
+        self.assertIn(f"--device={native_id}", args)
+        self.assertIn("--boot", args)
+        # Execute the shell quoting with a fake-only CLI shim, not just shlex.split.
+        shim = self.dir / "bin"
+        shim.mkdir(exist_ok=True)
+        exe = shim / "devlease"
+        exe.write_text(f"#!{sys.executable}\nfrom devlease.cli import main\nraise SystemExit(main())\n")
+        exe.chmod(0o755)
+        out = subprocess.run(["sh", "-c", hint], capture_output=True, text=True,
+                             cwd=self.dir, env={**self.env, "PATH": str(shim) + os.pathsep + self.env["PATH"]})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lease = json.loads(out.stdout)
+        self.assertEqual((lease["kind"], lease["id"]), (kind, native_id))
+        self.assertIn(f"boot {native_id}", self.log())
+        self.assertEqual(self.cli("release", str(lease["lease"])).returncode, 0)
+
+    def test_unleased_device_hints_use_the_real_platform_and_id(self):
+        self.cli("status")
+        for command, kind, native_id in (
+                ("xcrun simctl boot UDID-PAD", "ios", "UDID-PAD"),
+                ("adb -s emulator-5554 shell ls", "android", "Pixel_8_API_35"),
+                ("emulator -avd Pixel_8_API_35", "android", "Pixel_8_API_35")):
+            with self.subTest(command=command):
+                self.assert_acquire_hint_works(command, kind, native_id)
+
+    def test_unsafe_ids_are_quoted_and_leading_dashes_are_valid_arguments(self):
+        for native_id in ("-odd", "Пиксель 8", "AVD name's $(touch INJECTED); `touch ALSO_INJECTED`"):
+            with self.subTest(native_id=native_id):
+                data = {"devices": [{"kind": "android", "native_id": native_id,
+                                     "name": native_id, "profile": "phone", "os": "35"}]}
+                self.fake.write_text(json.dumps(data))
+                # Each name gets a fresh registry, while every backend remains fake.
+                self.env["DEVLEASE_DIR"] = str(self.dir / f"state-{len(native_id)}")
+                self.cli("status")
+                self.assert_acquire_hint_works("adb -s emulator-5554 shell ls", "android", native_id)
+                self.assertFalse((self.dir / "INJECTED").exists())
+                self.assertFalse((self.dir / "ALSO_INJECTED").exists())
+
+    def test_control_characters_in_device_ids_are_displayed_without_a_shell_hint(self):
+        native_id = "name\nwith\tcontrols\x1b"
+        self.fake.write_text(json.dumps({"devices": [
+            {"kind": "android", "native_id": native_id, "name": native_id, "profile": "phone", "os": "35"}]}))
+        self.cli("status")
+        out = self.hook("adb -s emulator-5554 shell ls")
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("DEVICE_NOT_LEASED: android", out.stderr)
+        self.assertIn(json.dumps(native_id), out.stderr)
+        self.assertNotIn(native_id, out.stderr)
+        self.assertNotIn("Next: devlease acquire ", out.stderr)
+        self.assertIn("Next: devlease status --json", out.stderr)
+
+    def test_native_id_colliding_with_another_name_does_not_guess_a_lease(self):
+        data = json.loads(json.dumps(DEVICES))
+        data["devices"].append({"kind": "android", "native_id": "Other_AVD",
+                                "name": "Pixel_8_API_35", "profile": "phone", "os": "35"})
+        self.fake.write_text(json.dumps(data))
+        self.cli("status")
+        out = self.hook("adb -s emulator-5554 shell ls")
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("DEVICE_NOT_LEASED: android", out.stderr)
+        self.assertNotIn("Next: devlease acquire ", out.stderr)
+        self.assertIn("Next: devlease status --json", out.stderr)
+
+    def test_direct_probe_stops_device_work_and_explains_how_to_retry(self):
+        out = self.cli("hook", "probe")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("GUARD_NOT_VERIFIED", out.stderr)
+        self.assertIn("stop device work", out.stderr.lower())
+        self.assertIn("separate tool call", out.stderr)
+        self.assertEqual(self.log(), [])
+
+    def test_ambiguous_names_and_multiple_targets_do_not_guess_a_lease(self):
+        data = json.loads(json.dumps(DEVICES))
+        for device in data["devices"]:
+            device["name"] = "shared"
+        self.fake.write_text(json.dumps(data))
+        self.cli("status")
+        for command in ("flutter run -d shared", "flutter test -d UDID-PAD -d UDID-PHONE"):
+            with self.subTest(command=command):
+                out = self.hook(command)
+                self.assertEqual(out.returncode, 2)
+                self.assertIn("DEVICE_NOT_LEASED", out.stderr)
+                self.assertIn("devlease status --json", out.stderr)
+                self.assertNotIn("Next: devlease acquire ", out.stderr)
+                self.assertNotIn("ios|android", out.stderr)
 
     def test_using_an_unleased_pool_device_is_blocked_and_a_leased_one_allowed(self):
         self.cli("status")  # fills the pool
@@ -328,9 +455,15 @@ class Hook(Base):
         blocked = self.hook("devlease hook probe")
         self.assertEqual(blocked.returncode, 2)
         self.assertIn("probe intercepted", blocked.stderr)
+        self.assertIn("GUARD_VERIFIED", blocked.stderr)
+        self.assertIn("probe intercepted by the devlease PreToolUse hook", blocked.stderr)
+        self.assertIn("expected", blocked.stderr.lower())
+        self.assertIn("--boot", blocked.stderr)
         direct = self.cli("hook", "probe")
         self.assertEqual(direct.returncode, 1)
         self.assertIn("probe reached the CLI", direct.stderr)
+        self.assertIn("GUARD_NOT_VERIFIED", direct.stderr)
+        self.assertIn("stop device work", direct.stderr.lower())
         self.assertEqual(self.log(), [])
 
     def test_broken_registry_lets_commands_through(self):

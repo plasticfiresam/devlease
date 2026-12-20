@@ -215,7 +215,9 @@ def cmd_service(args) -> int:
 
 def cmd_hook(args) -> int:
     if args.event == "probe":
-        print("devlease: probe reached the CLI; the hook did not intercept this command", file=sys.stderr)
+        print("devlease: GUARD_NOT_VERIFIED: probe reached the CLI; the hook did not intercept "
+              "this command. Stop device work; ask for the hook to be connected to this runner, "
+              "then retry devlease hook probe as a separate tool call.", file=sys.stderr)
         return 1
     from .hook import main as hook_main
     return hook_main()

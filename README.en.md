@@ -10,10 +10,12 @@ fixed pool, hands each device to one agent at a time for a period the agent stat
 others wait in order, and gives a human one page to see and clean it all.
 
 ```sh
-devlease run --kind ios --profile phone --ttl 20m --boot -- sh -c 'flutter test -d "$DEVLEASE_SERIAL"'
 devlease status
 devlease serve        # http://127.0.0.1:7788
 ```
+
+For device work: separate hook probe → acquire with `--boot` → work → release
+(see [Workflow and responses](#workflow-and-responses)).
 
 ## Install
 
@@ -46,8 +48,12 @@ Python 3.11 or newer, no other dependencies. macOS with Xcode (`xcrun simctl`) a
 - **Writes are serialised** by `BEGIN IMMEDIATE` in a SQLite file (WAL) under `~/.cache/devlease`
   (`DEVLEASE_DIR` moves it), so every checkout and agent shares one registry.
 
-Exit codes: `0` ok, `2` bad arguments, `3` nothing in the pool matches, `4` a creation request
-waits for a human, `75` the wait ran out, `124` (`run`) the lease ran out.
+Exit codes: `0` ok, `2` bad arguments (or a hook refusal), `3` nothing in the pool matches,
+`4` a creation request waits for a human, `75` the wait ran out, `124` (`run`) the lease ran out.
+`run` also returns the child's code, including `75` and `124`: the code alone is insufficient.
+A registry wait timeout reports `devlease: no <kind> device became free in <wait>` before the
+child starts. Registry lease expiry reports `devlease: lease <number> ran out, stopping the command`.
+Check stderr and execution context: a child can also print similar messages.
 
 ## A device that is not in the pool
 
@@ -80,10 +86,51 @@ is treated as text. The hook inspects command text, not external scripts or the 
 lease holder. If the registry itself is broken, the hook lets the command through.
 
 Codex leases devices with the same CLI; Claude Code's hook registration does not apply to Codex.
-If a project requires the hook, send `devlease hook probe` as a separate shell tool call in the
-actual runner. Confirmation is a **pre-execution refusal** containing `probe intercepted by the
-devlease PreToolUse hook`. If the command reaches the CLI it exits 1. A successful `status`
-only confirms access to the registry.
+
+## Workflow and responses
+
+If a project requires the hook, first send the probe **as a separate shell tool call in the
+actual runner** you will use. Do not combine it with acquisition using `&&` or `;`:
+
+```sh
+devlease hook probe
+```
+
+The expected result is a **pre-execution refusal**, `GUARD_VERIFIED` with the exact substring
+`probe intercepted by the devlease PreToolUse hook`. The hook exits 2 to refuse the probe;
+this confirms interception, so acquire a lease in the next call. If the probe reaches the CLI,
+it exits 1 with `GUARD_NOT_VERIFIED`: stop device work, report it and ask for the hook to be
+connected to this runner. An unknown command, another refusal, success, or a missing expected
+interception also leaves the guard unverified. Continue independent work without devices;
+do not bypass the guard or change its settings yourself. A successful `status` only confirms
+registry access; calling `hook pretool` yourself only tests the handler.
+
+After verification, acquire a lease in the next call, do device work, then release the device.
+For one command, `run --boot` performs these three steps and releases the lease when it ends:
+
+```sh
+devlease run --kind ios --profile phone --ttl 20m --boot -- sh -c 'flutter test -d "$DEVLEASE_SERIAL"'
+```
+
+For multiple calls, use `acquire --boot`, save the lease JSON, work with its `serial`, then call
+`devlease release <lease>` (the number from JSON). The [skill](skills/devlease/SKILL.md) shows how
+to read it. Release shuts the device down by default; `release --keep-booted` preserves its
+running state when the user needs it.
+
+| Result | Next step |
+| --- | --- |
+| `GUARD_VERIFIED`, exact interception text, refused before execution | Expected; acquire a lease in the next call, then work and release. |
+| `GUARD_NOT_VERIFIED`, CLI exit 1 | Stop device work and report the missing runner hook; after it is connected, repeat the separate probe. |
+| Unknown probe, unknown refusal, success, or missing interception text | Guard unverified; stop device work and report the full diagnostic. |
+| `DEVICE_NOT_LEASED` | Acquire first. An unambiguous hint uses the actual kind and native id, includes `--boot`, and quotes shell arguments; Android serials map to the AVD id. For ambiguity, colliding selectors or control characters, use `devlease status --json` and choose an unambiguous target. |
+| `DIRECT_CREATION_FORBIDDEN` | Check `devlease status --json`; if none fits, consult `devlease request-device --help` and supply kind, name, profile, OS and reason. |
+| `waiting` on stderr | Acquisition is queued; let that call finish without polling or bypassing the queue. Do not use another holder's lease. |
+| `75` with the registry wait-timeout diagnostic | No lease acquired; report the timeout. Retrying or selecting another compatible device must respect the queue. |
+| `124` with the registry lease-expiry diagnostic from `run` | Command stopped, lease released; report expiry, then acquire again to continue. |
+| Child exit `75` or `124` without a registry timeout diagnostic | Handle the child failure using its output; `run` releases the lease. |
+| `3`, no matching pool device | Inspect `status --json`, then use `request-device` if needed. |
+| `4`, request `pending` | Report the request number; a human decides. Continue independent work. |
+| Other failure or unclear diagnostic source | Report it and inspect the output before retrying device work. |
 
 ## The web page
 

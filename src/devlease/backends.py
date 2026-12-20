@@ -112,6 +112,37 @@ def stop_owned(device_id, deadline):
             _forget_group(record)
 
 
+if sys.platform == "darwin" and not hasattr(os, "waitid"):
+    # Some macOS Python 3.11 builds omit the wrapper. waitpid/poll would reap
+    # the leader and let its PID be reused before the final group signal.
+    import ctypes
+    import errno
+
+    class _DarwinSiginfo(ctypes.Structure):
+        # Darwin <sys/signal.h>, including the unused fields and reserved space.
+        _fields_ = [
+            ("si_signo", ctypes.c_int), ("si_errno", ctypes.c_int), ("si_code", ctypes.c_int),
+            ("si_pid", ctypes.c_int), ("si_uid", ctypes.c_uint), ("si_status", ctypes.c_int),
+            ("si_addr", ctypes.c_void_p), ("si_value", ctypes.c_void_p),
+            ("si_band", ctypes.c_long), ("padding", ctypes.c_ulong * 7),
+        ]
+
+    _waitid = ctypes.CDLL(None, use_errno=True).waitid
+    _waitid.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.POINTER(_DarwinSiginfo), ctypes.c_int)
+    _waitid.restype = ctypes.c_int
+
+    def _peek_exit(pid):
+        info = _DarwinSiginfo()
+        while _waitid(os.P_PID, pid, ctypes.byref(info), os.WEXITED | os.WNOWAIT | os.WNOHANG) < 0:
+            error = ctypes.get_errno()
+            if error != errno.EINTR:
+                raise OSError(error, os.strerror(error))
+        return info if info.si_pid == pid else None
+else:
+    def _peek_exit(pid):
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+
+
 class OwnedProcess:
     """Publish ownership before opening the launch gate; retain an unreaped PGID anchor."""
     def __init__(self, command, device_id, deadline, *, env=None, lock_fd=None, quiet=False):
@@ -156,7 +187,7 @@ class OwnedProcess:
         os.write(self.pipe, b"S")
 
     def exited(self):
-        info = os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        info = _peek_exit(self.process.pid)
         # Darwin can also report a stopped child despite WEXITED. A stop is not death.
         return info if info and info.si_code in (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED) else None
 

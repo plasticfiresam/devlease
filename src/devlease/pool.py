@@ -1,12 +1,17 @@
 """The registry rules: who may hold which device, for how long, in what order."""
+import contextlib
+import fcntl
+import math
 import os
 import re
 import shutil
+import subprocess
+import sys
 import time
 from dataclasses import dataclass
 
 from . import backends
-from .db import cfg, tx
+from .db import cfg, state_dir, tx
 
 KINDS = ("ios", "android")
 
@@ -45,7 +50,21 @@ def matches(dev, spec: Spec) -> bool:
     return True
 
 
-def alive(pid) -> bool:
+def process_info(pid, timeout=.2):
+    """OS ancestry and birth identity; an unavailable observation is never proof of death."""
+    try:
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "ppid=", "-o", "lstart=", "-o", "stat="],
+                             capture_output=True, text=True, timeout=timeout,
+                             env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
+        words = out.stdout.split()
+        if out.returncode or len(words) != 7:
+            return None
+        return int(words[0]), " ".join(words[1:6]), words[6]
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def alive(pid, start=None, timeout=.2) -> bool | None:
     if not pid:
         return True
     try:
@@ -53,8 +72,51 @@ def alive(pid) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:
+        return None
+    if start is None:
+        return None
+    info = process_info(pid, timeout=timeout)
+    if info is None:
+        return None
+    return info[1] == start and not info[2].startswith("Z")
+
+
+def inherited(con, spec: Spec) -> dict:
+    """Only a verified live run ancestor may lend its active compatible lease."""
+    reason = "the id does not identify a live compatible ancestor run"
+    try:
+        lease_id = int(os.environ["DEVLEASE_LEASE"])
+        row = con.execute("SELECT * FROM leases WHERE id=?", (lease_id,)).fetchone()
+        if not row or not row["run_owner"] or not row["pid_start"] or not row["pid"]:
+            raise ValueError(reason)
+        pid, seen = os.getppid(), set()
+        deadline = time.monotonic() + 1
+        for _ in range(128):
+            if pid <= 1 or pid in seen or time.monotonic() >= deadline:
+                break
+            seen.add(pid)
+            info = process_info(pid, timeout=max(.001, min(.2, deadline - time.monotonic())))
+            if info is None or info[2].startswith("Z"):
+                break
+            if pid == row["pid"] and info[1] == row["pid_start"]:
+                # All OS observations happen outside the common writer lock. Recheck the
+                # current registry state afterwards so release/expiry cannot authorize reuse.
+                with tx(con):
+                    current = con.execute(
+                        "SELECT l.*, d.kind, d.native_id, d.name, d.profile, d.os, d.present "
+                        "FROM leases l JOIN devices d ON d.id=l.device_id WHERE l.id=?", (lease_id,)).fetchone()
+                    if (current and current["run_owner"] and current["pid"] == pid
+                            and current["pid_start"] == info[1] and current["released_at"] is None
+                            and current["expires_at"] > time.time() and current["present"]
+                            and current["kind"] == spec.kind and matches(current, spec)):
+                        return lease_view(con, lease_id)
+                break
+            pid = info[0]
+    except (ValueError, KeyError, OverflowError):
         pass
-    return True
+    raise BadRequest(f"INHERITED_LEASE_REFUSED: {reason}; no queue or device action was started. "
+                     "Next: return to the owning run and check devlease status --json; if it ended "
+                     "or the request differs, start a separate top-level run after leaving its environment.")
 
 
 def sync(con, kind: str, force=False, backend=None) -> None:
@@ -86,40 +148,117 @@ def sync(con, kind: str, force=False, backend=None) -> None:
         con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)", (key, str(time.time())))
 
 
-def reap(con, now: float) -> list:
+def holder_states(con, budget=1):
+    """Gather bounded process evidence before entering a registry write transaction."""
+    deadline = time.monotonic() + budget
+    result = {}
+    for row in con.execute("SELECT id, pid, pid_start FROM leases WHERE released_at IS NULL AND expires_at>?",
+                           (time.time(),)).fetchall():
+        remaining = deadline - time.monotonic()
+        result[("lease", row["id"], row["pid"], row["pid_start"])] = (
+            alive(row["pid"], row["pid_start"], timeout=min(.2, remaining)) if remaining > 0 else None)
+    for row in con.execute("SELECT id, pid FROM waiters").fetchall():
+        result[("waiter", row["id"], row["pid"])] = alive(row["pid"])
+    return result
+
+
+def reap(con, now: float, liveness) -> list:
     """End leases that ran out or whose holder process died. Call inside a transaction."""
     ended = []
     for lease in con.execute("SELECT l.*, d.kind, d.native_id, d.port FROM leases l JOIN devices d ON d.id=l.device_id "
                              "WHERE l.released_at IS NULL").fetchall():
         reason = "expired" if lease["expires_at"] <= now else None
-        if not reason and not alive(lease["pid"]):
+        if not reason and liveness.get(("lease", lease["id"], lease["pid"], lease["pid_start"])) is False:
             reason = "holder-dead"
         if reason:
-            con.execute("UPDATE leases SET released_at=?, end_reason=? WHERE id=?", (now, reason, lease["id"]))
+            con.execute("UPDATE leases SET released_at=?, end_reason=?, cleanup_pending=1 WHERE id=?",
+                        (now, reason, lease["id"]))
             ended.append(lease)
     for w in con.execute("SELECT id, pid FROM waiters").fetchall():
-        if not alive(w["pid"]):
+        if liveness.get(("waiter", w["id"], w["pid"])) is False:
             con.execute("DELETE FROM waiters WHERE id=?", (w["id"],))
     return ended
 
 
-def shutdown_all(ended) -> None:
-    for lease in ended:
-        try:
-            backends.get(lease["kind"]).shutdown(lease)
-        except Exception:
-            pass
+@contextlib.contextmanager
+def device_lock(device_id, *, wait=0):
+    """Never wait under the SQLite lock. Children inherit this lock during shutdown."""
+    with open(state_dir() / f"device-{device_id}.lock", "a") as lock:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield None
+                    return
+                time.sleep(.01)
+        # Closing the descriptor (rather than LOCK_UN) also protects an orphaned backend
+        # child that still holds its inherited descriptor after its cleaner was killed.
+        yield lock.fileno()
+
+
+def shutdown_all(con, ended=None, *, timeout=30, spec=None) -> set:
+    """Try each pending cleanup once, without a common transaction around backend calls."""
+    deadline = time.monotonic() + timeout
+    candidates = con.execute(
+        "SELECT l.*, d.kind, d.native_id, d.name, d.profile, d.os, d.port FROM leases l "
+        "JOIN devices d ON d.id=l.device_id WHERE l.cleanup_pending=1 ORDER BY l.id").fetchall()
+    selected = None if ended is None else {r["id"] for r in ended}
+    attempted = set()
+    for candidate in candidates:
+        if selected is not None and candidate["id"] not in selected:
+            continue
+        if spec and (candidate["kind"] != spec.kind or not matches(candidate, spec)):
+            continue
+        if time.monotonic() >= deadline:
+            break
+        with device_lock(candidate["device_id"]) as lock_fd:
+            if lock_fd is None:
+                continue
+            with tx(con):
+                lease = con.execute(
+                    "SELECT l.*, d.kind, d.native_id, d.port FROM leases l "
+                    "JOIN devices d ON d.id=l.device_id WHERE l.id=?", (candidate["id"],)).fetchone()
+                if (not lease or not lease["cleanup_pending"] or lease["released_at"] is None
+                        or lease["device_id"] != candidate["device_id"]
+                        or (lease["kind"], lease["native_id"], lease["port"]) !=
+                        (candidate["kind"], candidate["native_id"], candidate["port"])
+                        or con.execute("SELECT 1 FROM leases WHERE device_id=? AND released_at IS NULL",
+                                       (lease["device_id"],)).fetchone()):
+                    continue
+            error = None
+            attempted.add(lease["id"])
+            try:
+                backends.stop_owned(lease["device_id"], deadline)
+                if lease["cleanup_shutdown"]:
+                    backends.get(lease["kind"]).shutdown(lease, lock_fd=lock_fd,
+                                                        timeout=max(.001, deadline - time.monotonic()))
+            except Exception as e:
+                error = str(e) or type(e).__name__
+            with tx(con):
+                con.execute("UPDATE leases SET cleanup_pending=?, cleanup_error=? WHERE id=? AND cleanup_pending=1",
+                            (int(error is not None), error, lease["id"]))
+            if error:
+                print(f"devlease: CLEANUP_PENDING: lease {lease['id']}, {lease['native_id']}: {error}. "
+                      f"Fix the backend, then retry: devlease release {lease['id']}; "
+                      "verify with devlease status --json", file=sys.stderr)
+    return attempted
 
 
 def _spec_of(w) -> Spec:
     return Spec(w["kind"], w["profile"], w["os"], w["device"])
 
 
-def attempt(con, waiter_id, spec: Spec, ttl: float, holder: str, pid: int | None, note: str):
+def attempt(con, waiter_id, spec: Spec, ttl: float, holder: str, pid: int | None, note: str,
+            *, run_owner=False):
     """One try to take a device. Returns (lease row | None, waiter id, ended leases)."""
+    liveness = holder_states(con)
+    identity = process_info(pid) if pid else None
     now = time.time()
     with tx(con):
-        ended = reap(con, now)
+        ended = reap(con, now, liveness)
         present = con.execute("SELECT * FROM devices WHERE kind=? AND present=1 ORDER BY name", (spec.kind,)).fetchall()
         if not any(matches(d, spec) for d in present):
             raise NoMatch(f"no {spec.kind} device in the pool matches {spec}")
@@ -127,7 +266,8 @@ def attempt(con, waiter_id, spec: Spec, ttl: float, holder: str, pid: int | None
             waiter_id = con.execute(
                 "INSERT INTO waiters(kind, profile, os, device, holder, pid, note, since) VALUES(?,?,?,?,?,?,?,?)",
                 (spec.kind, spec.profile, spec.os, spec.device, holder, os.getpid(), note, now)).lastrowid
-        busy = {r["device_id"] for r in con.execute("SELECT device_id FROM leases WHERE released_at IS NULL")}
+        busy = {r["device_id"] for r in con.execute(
+            "SELECT device_id FROM leases WHERE released_at IS NULL OR cleanup_pending=1")}
         if len(busy & {d["id"] for d in present}) < cfg(con, f"limit_{spec.kind}"):
             earlier = [_spec_of(w) for w in con.execute(
                 "SELECT * FROM waiters WHERE kind=? AND id<? ORDER BY id", (spec.kind, waiter_id))]
@@ -136,11 +276,18 @@ def attempt(con, waiter_id, spec: Spec, ttl: float, holder: str, pid: int | None
                     continue
                 if any(matches(d, e) for e in earlier):
                     continue  # someone who came first can use this device
-                lease_id = con.execute(
-                    "INSERT INTO leases(device_id, holder, pid, note, acquired_at, expires_at) VALUES(?,?,?,?,?,?)",
-                    (d["id"], holder, pid, note, now, now + ttl)).lastrowid
-                con.execute("DELETE FROM waiters WHERE id=?", (waiter_id,))
-                return lease_view(con, lease_id), waiter_id, ended
+                with device_lock(d["id"]) as lock_fd:
+                    if lock_fd is None:
+                        continue
+                    if backends.owned_busy(d["id"]):
+                        continue
+                    lease_id = con.execute(
+                        "INSERT INTO leases(device_id, holder, pid, note, acquired_at, expires_at, pid_start, run_owner) "
+                        "VALUES(?,?,?,?,?,?,?,?)",
+                        (d["id"], holder, pid, note, now, now + ttl,
+                         identity[1] if identity else None, int(run_owner))).lastrowid
+                    con.execute("DELETE FROM waiters WHERE id=?", (waiter_id,))
+                    return lease_view(con, lease_id), waiter_id, ended
         return None, waiter_id, ended
 
 
@@ -153,7 +300,8 @@ def lease_view(con, lease_id: int) -> dict:
     return {"lease": row["id"], "kind": row["kind"], "device": row["name"], "id": row["native_id"],
             "serial": backend.serial(row), "profile": row["profile"], "os": row["os"],
             "expires_at": row["expires_at"], "holder": row["holder"], "released_at": row["released_at"],
-            "end_reason": row["end_reason"]}
+            "end_reason": row["end_reason"], "cleanup_pending": bool(row["cleanup_pending"]),
+            "cleanup_error": row["cleanup_error"]}
 
 
 def waiting_message(con, spec: Spec) -> str:
@@ -169,20 +317,22 @@ def waiting_message(con, spec: Spec) -> str:
 
 def check_ttl(con, ttl: float) -> None:
     limit = cfg(con, "max_ttl")
-    if ttl <= 0 or ttl > limit:
-        raise BadRequest(f"--ttl must be between 1s and {limit}s (the machine-wide cap), got {int(ttl)}s")
+    if not math.isfinite(ttl) or ttl <= 0 or ttl > limit:
+        raise BadRequest(f"--ttl must be between 1s and {limit}s (the machine-wide cap), got {ttl}s")
 
 
 def renew(con, lease_id: int, ttl: float) -> dict:
     check_ttl(con, ttl)
+    liveness = holder_states(con)
     now = time.time()
     with tx(con):
-        ended = reap(con, now)
+        reap(con, now, liveness)
         row = con.execute("SELECT * FROM leases WHERE id=?", (lease_id,)).fetchone()
-        if not row or row["released_at"] is not None:
-            raise BadRequest(f"lease {lease_id} is not active (expired or released)")
-        con.execute("UPDATE leases SET expires_at=? WHERE id=?", (now + ttl, lease_id))
-    shutdown_all(ended)
+        valid = row and row["released_at"] is None
+        if valid:
+            con.execute("UPDATE leases SET expires_at=? WHERE id=?", (now + ttl, lease_id))
+    if not valid:
+        raise BadRequest(f"lease {lease_id} is not active (expired or released)")
     return lease_view(con, lease_id)
 
 
@@ -194,23 +344,31 @@ def release(con, lease_id: int, shutdown=True) -> dict:
         if not row:
             raise BadRequest(f"no lease {lease_id}")
         if row["released_at"] is None:
-            con.execute("UPDATE leases SET released_at=?, end_reason='released' WHERE id=?", (now, lease_id))
-    if shutdown and row["released_at"] is None:
-        shutdown_all([row])
+            con.execute("UPDATE leases SET released_at=?, end_reason='released', cleanup_pending=?, "
+                        "cleanup_shutdown=? WHERE id=?",
+                        (now, int(shutdown or bool(backends.owned_groups(row["device_id"]))),
+                         int(shutdown), lease_id))
+        elif not shutdown and row["cleanup_pending"]:
+            raise BadRequest("cleanup already started; --keep-booted cannot cancel it")
+    shutdown_all(con, [row])
     return lease_view(con, lease_id)
 
 
 def state(con) -> dict:
     """Everything the status command and the web page show."""
+    liveness = holder_states(con)
     now = time.time()
     with tx(con):
-        ended = reap(con, now)
-    shutdown_all(ended)
+        reap(con, now, liveness)
+    shutdown_all(con)
     devices = []
     for d in con.execute("SELECT * FROM devices WHERE present=1 ORDER BY kind, name").fetchall():
-        lease = con.execute("SELECT * FROM leases WHERE device_id=? AND released_at IS NULL", (d["id"],)).fetchone()
+        lease = con.execute("SELECT * FROM leases WHERE device_id=? AND "
+                            "(released_at IS NULL OR cleanup_pending=1) ORDER BY id DESC LIMIT 1",
+                            (d["id"],)).fetchone()
         devices.append({**dict(d), "serial": backends.get(d["kind"]).serial(d),
-                        "lease": dict(lease) if lease else None})
+                        "lease": {**dict(lease), "cleanup_pending": bool(lease["cleanup_pending"])}
+                        if lease else None})
     return {
         "now": now,
         "devices": devices,

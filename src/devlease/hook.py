@@ -140,15 +140,15 @@ def main() -> int:
             return 0
         from . import pool
         from .db import connect, tx
-        con = connect()
+        con = connect(timeout=.2)
         if re.fullmatch(r"(?:\S*/)?devlease\s+hook\s+probe", command.strip()):
             print("devlease: GUARD_VERIFIED: probe intercepted by the devlease PreToolUse hook. "
                   "This is the expected probe refusal; next: acquire a lease with --boot, "
                   "then do device work and release the lease.", file=sys.stderr)
             return 2
+        liveness = pool.holder_states(con, budget=.1)
         with tx(con):
-            ended = pool.reap(con, time.time())
-        pool.shutdown_all(ended)
+            pool.reap(con, time.time(), liveness)
         active, known = set(), set()
         devices = con.execute("SELECT d.id, d.native_id, d.name, d.kind, d.port, "
                              "(SELECT 1 FROM leases l WHERE l.device_id=d.id AND l.released_at IS NULL) AS leased "
@@ -159,7 +159,10 @@ def main() -> int:
             if d["leased"]:
                 active |= names
         reason = check(command, active, known, devices)
-    except Exception:
+    except Exception as e:
+        print(f"devlease: REGISTRY_UNAVAILABLE: {e}. Guard check was not completed; "
+              "ordinary commands remain allowed. Stop device work, restore registry access, "
+              "then retry devlease status --json and the separate devlease hook probe.", file=sys.stderr)
         return 0  # a broken registry must not stop every command
     if reason:
         print(f"devlease: {reason}", file=sys.stderr)

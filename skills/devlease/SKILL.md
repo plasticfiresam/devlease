@@ -29,7 +29,7 @@ Continue independent work that needs no device. Do not bypass the guard or chang
 integration. Claude Code's registration alone does not verify Codex or another runner.
 
 The order is: separate probe call → acquire with `--boot` → device work → release.
-`run --boot` combines the last three steps and releases automatically.
+A top-level `run --boot` combines the last three steps and releases its lease automatically.
 
 ## Rules
 
@@ -38,7 +38,7 @@ The order is: separate probe call → acquire with `--boot` → device work → 
 2. State how long you need the device with `--ttl`. The machine cap defaults to 30 minutes
    (`devlease config max_ttl` shows seconds). Estimate the work, and take what you need.
 3. Give the device back as soon as you finish. If you cannot say when you will finish, use `run`:
-   it releases the device however the command ends.
+   a top-level run releases its lease however the command ends; a nested run preserves its parent.
 4. Do not wait around the queue by polling: `acquire` already waits in order and tells you who
    holds the device and for how long. If `--wait` runs out (exit 75), tell the user instead of
    working around the registry.
@@ -77,7 +77,80 @@ devlease release "$lease"               # shuts the device down
 On Android, `.id` is the AVD name, `.serial` is the running emulator (e.g. `emulator-5554`),
 and `.lease` is the number for `renew` and `release`. Re-read the file in a fresh shell.
 `devlease status` shows active lease numbers, holders, time left and the queue. To look up
-an active lease by number: `devlease status --json | jq '.devices[] | select(.lease.id == 117)'`.
+an active lease by number:
+`devlease status --json | jq '.devices[] | select(.lease.id == 117 and .lease.released_at == null)'`.
+
+### Nested runs
+
+Inside an existing `run`, a compatible nested `run` reuses its parent's active lease without
+another queue, renewal or automatic parent release. The registry must confirm the recorded
+owner PID and start time in the nested process's live ancestry. One inherited ID, environment
+variables, a holder label, a booted device or an open app is not ownership evidence. A manual
+`acquire` cannot lend a lease to nested `run`; use its serial directly for the manual workflow.
+All supplied kind/profile/OS/device selectors must match. Put `--boot` on the outer run;
+nested runs use the same device without another boot.
+
+The command budget is `min(requested TTL, remaining lease time, enclosing run budget)`.
+The device, serial, lease ID and internal deadline are inherited automatically. Do not copy
+them to a separate session. `INHERITED_LEASE_REFUSED` (exit 2) means no queue, boot, renewal
+or release was attempted. Return to the owning run and check `devlease status --json`; if the
+request differs or the run ended, leave that environment and start a separate top-level run.
+Do not substitute another holder's ID or silently acquire around a failed inheritance check.
+
+Manual leases without `--pid` survive CLI exit until release or TTL. Process death must be
+confirmed; unavailable liveness evidence, including missing birth identity in an old database,
+does not justify shutdown. Additive migration preserves old rows. Explicit release and renewal
+still work; renewal does not enlarge an already established run command budget.
+
+`run` stops its own command group on TTL, SIGINT, SIGTERM and SIGHUP, and a separate supervisor
+also stops it if the CLI owner is killed with SIGKILL. Descendants that intentionally detach
+into a separate group/session are unsupported. Signal status is `128 + signal`; command startup
+failure is 127. After a hard crash, the next registry call reaps a confirmed dead owner or waits
+for TTL. The nested run does not automatically release the parent on any of these paths.
+
+The command and its supervisor share a private group. The live owner also kills that group if
+the supervisor dies, retaining its unreaped PID until the final signal; it enforces TTL even
+if the supervisor is stopped. Before work starts, devlease publishes a group record and a
+private inherited lifetime lock in the registry directory. If both controllers die, cleanup
+stops that verified group before handing the device to another lease. A surviving group with
+missing ownership proof stays reserved with `CLEANUP_PENDING`; confirm that the original command
+has stopped, then retry release. Never kill an unknown group or delete `process-*.json` or
+`process-*.lock` to force recovery. Commands that deliberately detach or close inherited
+ownership descriptors are unsupported.
+
+Android keeps the startup observer until readiness and handoff are confirmed. If the owner
+dies before handoff, its unfinished emulator is stopped before reassignment, even when adb
+reports the serial absent. A crashed manual `acquire` without a PID still holds the lease
+until release or TTL; startup supervision does not convert it into a PID-bound lease.
+
+### Cleanup and unavailable registry
+
+Release and reap reserve the device through confirmed shutdown, outside the common database
+transaction and under a device lock inherited by backend children. A crashed cleaner cannot
+leave a delayed shutdown able to affect a new lease. Unrelated devices and ordinary hook checks
+do not wait for that shutdown. `release --keep-booted` skips device shutdown but stops associated
+commands and unfinished startup before reassignment. Deferred cleanup preserves that choice
+in `cleanup_shutdown`; it cannot cancel shutdown already in progress. Repeating an old release
+never shuts down a newer lease.
+
+`CLEANUP_PENDING` means the device stays unavailable. `release` exits 1 and its JSON includes
+`cleanup_pending` and `cleanup_error`; `status --json` keeps this record in `.devices[].lease`
+even though `released_at` is set. Fix the reported backend failure, confirm any hung call has
+finished, then retry `devlease release <old lease>` and `devlease status --json`. Require cleanup
+to clear before acquiring. Never delete the database or lock files, clear a lock by timeout,
+or assume a process died. Each call attempts a cleanup record at most once, with a total
+30-second cleanup budget, capped by the remaining `--wait` during acquisition. A persistent
+failure respects the wait timeout. Confirmed already stopped devices succeed; Android waits
+for the serial to disappear after kill.
+An occupied device lock does not consume the backend attempt: retrying the lock remains bounded
+by `--wait` and does not repeat a failed backend call.
+
+`REGISTRY_UNAVAILABLE` from the CLI exits 1. Stop device work, restore access and verify
+`devlease status --json`, then the separate hook probe. The hook reports this diagnostic but
+keeps ordinary commands allowed, with a 0.2-second SQLite wait and no backend shutdown calls;
+this does not verify the guard or authorize device work. Process ancestry and locks use POSIX
+`ps`, `flock` and `waitid`. They coordinate trusted local processes, not hostile users with database or
+process-control access.
 
 Selectors: `--profile phone|tablet|<part of the name>`, `--os 27.0` (iOS) or `--os 35` (Android API),
 `--device "<exact name or id>"`. The shortest working selector is the best one.
@@ -102,9 +175,12 @@ does not establish the source.
 | `DEVICE_NOT_LEASED` | Acquire before retrying. When unambiguous, the hint uses the real kind and native id (also for Android serials), includes `--boot`, and quotes shell arguments. Otherwise use `devlease status --json` and choose an unambiguous target; control characters or colliding selectors get no generated lease command. |
 | `DIRECT_CREATION_FORBIDDEN` | Use `devlease status --json`; if none fits, consult `devlease request-device --help` and request the required kind, name, profile and OS with a reason. |
 | `waiting` on stderr | Acquisition is queued; let that call wait. Do not poll, create a device, or use someone else's lease. |
+| `INHERITED_LEASE_REFUSED`, exit 2 | Parent unverified or incompatible; return to its run and inspect status. Leave that environment before separate work. |
+| `CLEANUP_PENDING`, release exit 1 | Fix the backend, confirm any hung call finished, retry the old release and inspect status JSON; the device stays unavailable. |
+| `REGISTRY_UNAVAILABLE` | Stop device work, restore access, then check status and the separate probe. Ordinary commands remain allowed by the hook. |
 | `75` with the registry wait-timeout diagnostic | No lease was acquired; report the timeout. A retry or another compatible selector must respect the queue. |
-| `124` with the registry lease-expiry diagnostic from `run` | The command was stopped and the lease released; report expiry, then acquire again for further device work. |
-| Child exit `75` or `124` without a registry timeout diagnostic | Handle the child failure using its output; `run` releases the lease. |
+| `124` with the registry lease-expiry diagnostic from `run` | Command stopped; a top-level run releases its lease, a nested run preserves its parent. Check cleanup before continuing. |
+| Child exit `75` or `124` without a registry timeout diagnostic | Handle its output; a top-level run releases its lease, a nested run preserves its parent. |
 | `3` / no matching pool device | Inspect `status --json`, then use `request-device` if needed. |
 | `4` / creation `pending` | Report the request; a human decides. Continue independent work. |
 | Other failure or unclear diagnostic source | Report it and inspect the output before retrying device work. |

@@ -1,27 +1,214 @@
 """Talks to the real simulators and emulators (or to a file in tests)."""
 import json
+import fcntl
 import os
 import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import time
+import uuid
 from pathlib import Path
+
+from .db import state_dir
 
 
 class BackendError(RuntimeError):
     pass
 
 
-def _run(cmd, timeout=120, input=None):
+def _group_exists(pgid):
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input)
-    except FileNotFoundError as e:
-        raise BackendError(f"{cmd[0]} not found: {e}") from e
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _forget_group(record):
+    record.unlink(missing_ok=True)
+    record.with_suffix(".lock").unlink(missing_ok=True)
+
+
+def owned_groups(device_id):
+    return list(state_dir().glob(f"process-{device_id}-*.json"))
+
+
+def _read_group(record):
+    pgid = json.loads(record.read_text())["pgid"]
+    if type(pgid) is not int or pgid <= 1 or pgid == os.getpgrp():
+        raise ValueError("invalid owned process group")
+    return pgid
+
+
+def _wait_token(token, deadline):
+    while True:
+        try:
+            fcntl.flock(token, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise BackendError("owned process group has not stopped; retry release")
+            time.sleep(.01)
+
+
+def owned_busy(device_id):
+    """Called under the device lock; never infer death from an unlocked token alone."""
+    for record in owned_groups(device_id):
+        with record.with_suffix(".lock").open("a") as token:
+            try:
+                fcntl.flock(token, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            try:
+                pgid = _read_group(record)
+            except (OSError, ValueError, KeyError, TypeError):
+                # The launch gate is opened only after this record has been written.
+                _forget_group(record)
+                continue
+            if _group_exists(pgid):
+                return True  # surviving descendants without the token: ownership is unknown
+            _forget_group(record)
+    return False
+
+
+def stop_owned(device_id, deadline):
+    """Stop registered groups before backend cleanup, under the same device lock.
+
+    Only group members inherit the private flock token. While it is locked, their PGID
+    cannot be reused by an unrelated group. An unlocked token with a surviving group is
+    ambiguous and stays reserved rather than authorizing a signal to an unknown process.
+    """
+    for record in owned_groups(device_id):
+        with record.with_suffix(".lock").open("a") as token:
+            try:
+                fcntl.flock(token, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = False
+            except BlockingIOError:
+                locked = True
+            try:
+                pgid = _read_group(record)
+            except (OSError, ValueError, KeyError, TypeError):
+                if locked:
+                    # The owner may have died before publishing a PGID. Its gated helper
+                    # cannot launch work and will close this token after observing EOF.
+                    _wait_token(token, deadline)
+                _forget_group(record)
+                continue
+            if locked:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                _wait_token(token, deadline)
+            elif _group_exists(pgid):
+                raise BackendError("owned process token is unavailable but its group still exists; "
+                                   "confirm the original command has stopped before retrying release")
+            _forget_group(record)
+
+
+class OwnedProcess:
+    """Publish ownership before opening the launch gate; retain an unreaped PGID anchor."""
+    def __init__(self, command, device_id, deadline, *, env=None, lock_fd=None, quiet=False):
+        self.record = state_dir() / f"process-{device_id}-{uuid.uuid4().hex}.json"
+        self.pipe = None
+        self.process = None
+        with self.record.with_suffix(".lock").open("a") as token:
+            fcntl.flock(token, fcntl.LOCK_EX)
+            self.record.write_text("{}")
+            read, self.pipe = os.pipe()
+            try:
+                with open(os.devnull, "wb") as log:
+                    self.process = subprocess.Popen(
+                        [sys.executable, "-c", "import json,sys;from devlease.cli import supervise;"
+                         "raise SystemExit(supervise(json.loads(sys.argv[1]),int(sys.argv[2]),"
+                         "float(sys.argv[3]),sys.argv[4],int(sys.argv[5])))",
+                         json.dumps(command), str(read), str(deadline), "startup" if quiet else "command",
+                         str(token.fileno())], env=env,
+                        stdout=log if quiet else None, stderr=log if quiet else None,
+                        pass_fds=(read, token.fileno()) + (() if lock_fd is None else (lock_fd,)),
+                        start_new_session=True)
+            except BaseException:
+                os.close(self.pipe)
+                self.pipe = None
+                _forget_group(self.record)
+                raise
+            finally:
+                os.close(read)
+        # No parent retains the private token when the process record becomes visible.
+        try:
+            self.record.write_text(json.dumps({"pgid": self.process.pid}))
+        except BaseException:
+            self.finish()
+            raise
+
+    def start(self):
+        os.write(self.pipe, b"S")
+
+    def exited(self):
+        info = os.waitid(os.P_PID, self.process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        # Darwin can also report a stopped child despite WEXITED. A stop is not death.
+        return info if info and info.si_code in (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED) else None
+
+    def finish(self, *, preserve=False):
+        if self.process.returncode is not None:
+            return self.process.returncode
+        if self.pipe is not None:
+            if preserve:
+                try:
+                    os.write(self.pipe, b"D")
+                except BrokenPipeError:
+                    preserve = False
+            os.close(self.pipe)
+            self.pipe = None
+        # Do not reap the leader before the final group signal: its PID is our anchor,
+        # including when the supervisor itself received SIGKILL.
+        if preserve:
+            deadline = time.monotonic() + 2
+            while not self.exited() and time.monotonic() < deadline:
+                time.sleep(.01)
+            preserve = bool(self.exited() and self.exited().si_status == 0)
+        if not preserve:
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # Darwin reports EPERM for a group containing only zombies. It is safe
+                # only with our unreaped, exited leader and no inherited lifetime token.
+                with self.record.with_suffix(".lock").open("a") as token:
+                    try:
+                        fcntl.flock(token, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        raise
+                    if not self.exited():
+                        raise
+            with self.record.with_suffix(".lock").open("a") as token:
+                _wait_token(token, time.monotonic() + 2)
+        try:
+            result = self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired as e:
+            raise BackendError("owned supervisor has not exited; retry release") from e
+        _forget_group(self.record)
+        return result
+
+
+def _run(cmd, timeout=120, input=None, *, lock_fd=None, already_stopped=None):
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input,
+                             pass_fds=() if lock_fd is None else (lock_fd,))
+    except OSError as e:
+        raise BackendError(f"could not execute {cmd[0]}: {e}") from e
     except subprocess.TimeoutExpired as e:
         raise BackendError(f"{' '.join(cmd)} timed out after {timeout}s") from e
     if out.returncode != 0:
+        if already_stopped and re.search(already_stopped, out.stderr + out.stdout):
+            return None
         raise BackendError(f"{' '.join(cmd)} failed: {(out.stderr or out.stdout).strip()}")
     return out.stdout
 
@@ -62,12 +249,16 @@ class IOS:
                               "profile": ios_profile(d["name"]), "os": f"{m[1]}.{m[2]}"})
         return found
 
-    def boot(self, device):
-        subprocess.run(["xcrun", "simctl", "boot", device["native_id"]], capture_output=True)
-        _run(["xcrun", "simctl", "bootstatus", device["native_id"], "-b"], timeout=300)
+    def boot(self, device, *, lock_fd=None, timeout=300):
+        deadline = time.monotonic() + timeout
+        _run(["xcrun", "simctl", "boot", device["native_id"]], timeout=timeout, lock_fd=lock_fd,
+             already_stopped=r"current state: Booted\b")
+        _run(["xcrun", "simctl", "bootstatus", device["native_id"], "-b"],
+             timeout=max(.001, deadline - time.monotonic()), lock_fd=lock_fd)
 
-    def shutdown(self, device):
-        subprocess.run(["xcrun", "simctl", "shutdown", device["native_id"]], capture_output=True)
+    def shutdown(self, device, *, lock_fd=None, timeout=30):
+        _run(["xcrun", "simctl", "shutdown", device["native_id"]], timeout=timeout, lock_fd=lock_fd,
+             already_stopped=r"current state: Shutdown\b")
 
     def serial(self, device):
         return device["native_id"]
@@ -107,29 +298,59 @@ class Android:
     def serial(self, device):
         return f"emulator-{device['port']}"
 
-    def boot(self, device):
-        emulator = sdk_tool("emulator", "emulator")
+    def boot(self, device, *, lock_fd=None, timeout=300):
         adb = sdk_tool("platform-tools", "adb")
         serial = self.serial(device)
-        log = open(os.devnull, "wb")
-        subprocess.Popen([emulator, "-avd", device["native_id"], "-port", str(device["port"]),
-                          "-no-snapshot-save", "-no-boot-anim"], stdout=log, stderr=log,
-                         start_new_session=True)
-        deadline = time.time() + 300
-        while time.time() < deadline:
-            out = subprocess.run([adb, "-s", serial, "shell", "getprop", "sys.boot_completed"],
-                                 capture_output=True, text=True)
-            if out.stdout.strip() == "1":
-                return
-            time.sleep(3)
-        raise BackendError(f"{serial} did not finish booting in 300s")
-
-    def shutdown(self, device):
+        deadline = time.monotonic() + timeout
         try:
-            subprocess.run([sdk_tool("platform-tools", "adb"), "-s", self.serial(device), "emu", "kill"],
-                           capture_output=True, timeout=30)
-        except (BackendError, subprocess.TimeoutExpired):
-            pass
+            ready = _run([adb, "-s", serial, "shell", "getprop", "sys.boot_completed"],
+                         timeout=min(2, timeout / 10), lock_fd=lock_fd)
+        except BackendError:
+            ready = ""
+        if ready.strip() == "1":
+            return  # release --keep-booted can leave an already running leased AVD
+        emulator = sdk_tool("emulator", "emulator")
+        process = OwnedProcess([emulator, "-avd", device["native_id"], "-port", str(device["port"]),
+                                "-no-snapshot-save", "-no-boot-anim"], device["id"], deadline,
+                               lock_fd=lock_fd, quiet=True)
+        try:
+            process.start()
+            while time.monotonic() < deadline:
+                if process.exited():
+                    raise BackendError(f"{serial} emulator exited during boot")
+                try:
+                    out = _run([adb, "-s", serial, "shell", "getprop", "sys.boot_completed"],
+                               timeout=max(.001, min(5, deadline - time.monotonic())), lock_fd=lock_fd)
+                except BackendError:
+                    out = ""  # adb can be unavailable until this emulator has started
+                if out.strip() == "1":
+                    if process.finish(preserve=True) != 0:
+                        raise BackendError(f"{serial} startup observer exited before boot handoff")
+                    return
+                time.sleep(min(.5, max(0, deadline - time.monotonic())))
+            raise BackendError(f"{serial} did not finish booting within the lease boot budget")
+        except BaseException:
+            if process.process.returncode is None:
+                process.finish()
+            raise
+
+    def shutdown(self, device, *, lock_fd=None, timeout=30):
+        serial = self.serial(device)
+        adb = sdk_tool("platform-tools", "adb")
+        absent = rf"error: device ['\"]?{re.escape(serial)}['\"]? not found\b"
+        deadline = time.monotonic() + timeout
+        if _run([adb, "-s", serial, "emu", "kill"], timeout=timeout, lock_fd=lock_fd,
+                already_stopped=absent) is None:
+            return
+        # The console acknowledges kill before the emulator exits. Do not hand its port to a
+        # new lease while the old emulator still answers, or on an ambiguous adb failure.
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if _run([adb, "-s", serial, "get-state"], timeout=remaining, lock_fd=lock_fd,
+                    already_stopped=absent) is None:
+                return
+            time.sleep(min(.1, max(0, deadline - time.monotonic())))
+        raise BackendError(f"{serial} did not shut down within {timeout}s")
 
     def create(self, name, profile, api, image=""):
         arch = "arm64-v8a" if platform.machine() == "arm64" else "x86_64"
@@ -171,10 +392,10 @@ class Fake:
     def list_devices(self):
         return [d for d in self._data()["devices"] if d["kind"] == self.kind]
 
-    def boot(self, device):
+    def boot(self, device, *, lock_fd=None, timeout=300):
         self._log(f"boot {device['native_id']}")
 
-    def shutdown(self, device):
+    def shutdown(self, device, *, lock_fd=None, timeout=30):
         self._log(f"shutdown {device['native_id']}")
 
     def serial(self, device):

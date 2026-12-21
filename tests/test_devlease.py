@@ -723,6 +723,41 @@ class Lifecycle(Base):
                     # Still verify that the normal fake backend can recover a failed shutdown.
                     self.assertEqual(self.cli("release", str(lease["lease"])).returncode, 0)
 
+    def test_android_refused_console_requires_confirmation_for_the_same_serial(self):
+        del self.env["DEVLEASE_FAKE_FILE"]
+        avds = Path(self.env["ANDROID_AVD_HOME"])
+        avds.mkdir()
+        (avds / "Pixel.ini").touch()
+        adb = Path(self.env["ANDROID_HOME"]) / "platform-tools" / "adb"
+        adb.parent.mkdir(parents=True)
+        adb.write_text("""#!/bin/sh
+case "$3" in
+  emu) echo "error: could not connect to TCP port ${2#emulator-}: Connection refused" >&2 ;;
+  get-state)
+    if [ "$ADB_EXIT" = 0 ]; then echo "$ADB_STATE"; exit 0; fi
+    echo "$ADB_STATE" >&2 ;;
+  *) echo "unexpected adb command" >&2 ;;
+esac
+exit 1
+""")
+        adb.chmod(0o755)
+        acquired = self.cli("acquire", "--kind", "android", "--ttl", "5m")
+        self.assertEqual(acquired.returncode, 0, acquired.stderr)
+        lease = json.loads(acquired.stdout)
+
+        for state, code in (("device", "0"), ("error: device offline", "1"),
+                            ("error: device 'emulator-9998' not found", "1")):
+            with self.subTest(state=state):
+                self.env.update(ADB_STATE=state, ADB_EXIT=code)
+                out = self.cli("release", str(lease["lease"]), timeout=3)
+                self.assertEqual(out.returncode, 1, out.stderr)
+                self.assertTrue(json.loads(out.stdout)["cleanup_pending"])
+
+        self.env.update(ADB_STATE=f"error: device '{lease['serial']}' not found", ADB_EXIT="1")
+        status = self.cli("status", "--json", timeout=3)
+        self.assertNotIn("CLEANUP_PENDING", status.stderr)
+        self.assertIsNone(json.loads(status.stdout)["devices"][0]["lease"])
+
     def test_android_kill_acknowledgement_is_not_shutdown_confirmation(self):
         sdk = self.dir / "sdk" / "platform-tools"
         sdk.mkdir(parents=True)

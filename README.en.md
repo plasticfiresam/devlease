@@ -222,7 +222,9 @@ cleanup at most once, with a total budget of 30 seconds or, for `acquire`, the r
 An occupied device lock does not consume that backend attempt; waiting stays within `--wait`.
 A persistent failure does not trigger an endless retry loop. Retry rechecks the current cleanup,
 device identity and absence of a newer active lease. A confirmed already stopped device succeeds;
-Android also waits for its serial to disappear after kill.
+Android also waits for its serial to disappear after kill. If the emulator console refuses the
+connection, devlease checks `adb get-state` once. Only `device … not found` for that serial
+confirms shutdown; `offline` does not.
 
 Older databases gain fields without replacing their records. An old row without a process
 start time cannot establish inherited ownership; unknown liveness does not trigger shutdown.

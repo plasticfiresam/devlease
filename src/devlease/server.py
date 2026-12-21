@@ -54,7 +54,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._trusted():
             return self._send(403, {"error": "bad host"})
         if self.path == "/":
-            return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+            return self._send(200, PAGE, "text/html; charset=utf-8")
         if self.path == "/api/state":
             data = pool.state(self.con)
             metrics, sampled_at = self.server.metrics.sample()

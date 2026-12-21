@@ -1,8 +1,11 @@
 """Command line: acquire, run, release, renew, status, request-device, config, serve, service, hook."""
 import argparse
 import json
+import math
 import os
+import selectors
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -40,26 +43,42 @@ def add_spec(p, need_ttl=True):
     p.add_argument("--note", default="", help="what the device is for, shown to the others who wait")
 
 
-def acquire(con, args, pid):
+def acquire(con, args, pid, *, run_owner=False):
     spec = pool.Spec(args.kind, args.profile, args.os, args.device)
     ttl = parse_duration(args.ttl)
     pool.check_ttl(con, ttl)
+    wait = parse_duration(args.wait)
+    if not math.isfinite(wait) or wait < 0:
+        raise pool.BadRequest("--wait must be a finite nonnegative duration")
+    if pid is not None and pid <= 0:
+        raise pool.BadRequest("--pid must be a positive process id")
     pool.sync(con, args.kind)
-    deadline = time.time() + parse_duration(args.wait)
+    context = pool.launch_context()
+    wait_started = time.monotonic()
+    deadline = wait_started + wait
     waiter, told = None, False
+    tried_cleanup = set()
     try:
         while True:
-            lease, waiter, ended = pool.attempt(con, waiter, spec, ttl, holder_name(), pid, args.note)
-            pool.shutdown_all(ended)
+            lease, waiter, ended = pool.attempt(con, waiter, spec, ttl, holder_name(), pid, args.note,
+                                              run_owner=run_owner, context=context, wait_started=wait_started)
             if lease:
                 waiter = None
                 return lease
-            if time.time() >= deadline:
+            remaining = deadline - time.monotonic()
+            pending = [r for r in con.execute("SELECT id FROM leases WHERE cleanup_pending=1")
+                       if r["id"] not in tried_cleanup]
+            if remaining > 0 and pending:
+                attempted = pool.shutdown_all(con, pending, timeout=min(30, remaining), spec=spec)
+                tried_cleanup.update(attempted)
+                if attempted:
+                    continue
+            if time.monotonic() >= deadline:
                 raise pool.Timeout(f"no {args.kind} device became free in {args.wait}")
             if not told:
                 print(pool.waiting_message(con, spec), file=sys.stderr, flush=True)
                 told = True
-            time.sleep(1)
+            time.sleep(min(.1, max(0, deadline - time.monotonic())))
     finally:
         if waiter is not None:
             with tx(con):
@@ -69,7 +88,25 @@ def acquire(con, args, pid):
 def boot(con, lease):
     row = con.execute("SELECT d.* FROM leases l JOIN devices d ON d.id=l.device_id WHERE l.id=?",
                       (lease["lease"],)).fetchone()
-    backends.get(lease["kind"]).boot(row)
+    with pool.device_lock(row["id"]) as lock_fd:
+        if lock_fd is None:
+            raise backends.BackendError("device operation still in progress; inspect devlease status --json")
+        active = con.execute("SELECT * FROM leases WHERE id=? AND released_at IS NULL AND expires_at>?",
+                             (lease["lease"], time.time())).fetchone()
+        if not active:
+            raise backends.BackendError("lease ended before boot; acquire again")
+        try:
+            backends.get(lease["kind"]).boot(row, lock_fd=lock_fd,
+                                             timeout=min(300, active["expires_at"] - time.time()))
+        except backends.BackendError:
+            with tx(con):
+                pool.event(con, lease["lease"], "boot-failed")
+            raise
+        if not con.execute("SELECT 1 FROM leases WHERE id=? AND released_at IS NULL AND expires_at>?",
+                           (lease["lease"], time.time())).fetchone():
+            raise backends.BackendError("lease ended during boot; acquire again")
+        with tx(con):
+            pool.event(con, lease["lease"], "boot-completed")
 
 
 def cmd_acquire(args) -> int:
@@ -86,52 +123,218 @@ def cmd_acquire(args) -> int:
     return 0
 
 
-def cmd_run(args) -> int:
-    """Hold a device while one command runs; release it however the command ends."""
-    if not args.command:
-        print("devlease: run needs a command after --", file=sys.stderr)
-        return 2
-    con = connect()
-    lease = acquire(con, args, os.getpid())
-    env = {**os.environ, "DEVLEASE_DEVICE": lease["id"], "DEVLEASE_SERIAL": lease["serial"],
-           "DEVLEASE_LEASE": str(lease["lease"])}
-    child = None
+class RunInterrupted(BaseException):
+    def __init__(self, signum):
+        self.signum = signum
+
+
+def supervise(command, owner_fd, deadline, label, token_fd, result_fd=None):
+    """Own only this command's process group, even when the CLI owner is killed outright.
+
+    The private pipe closes on owner death (also SIGKILL). This small separate process can then
+    terminate and reap the command; it has no registry write or device shutdown responsibilities.
+    """
+    interrupted = 0
 
     def stop(signum, _frame):
-        if child and child.poll() is None:
-            child.send_signal(signum)
+        nonlocal interrupted
+        interrupted = signum
 
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop)
+    selector = selectors.DefaultSelector()
+    selector.register(owner_fd, selectors.EVENT_READ)
+    child = None
+    orphaned = False
+    detached = False
     code = 1
+    reason, signum, started_at, started = "unknown", None, None, None
     try:
-        if args.boot:
-            boot(con, lease)
-        child = subprocess.Popen(args.command, env=env)
-        try:
-            code = child.wait(timeout=max(1, lease["expires_at"] - time.time()))
-        except subprocess.TimeoutExpired:
-            print(f"devlease: lease {lease['lease']} ran out, stopping the command", file=sys.stderr)
-            child.terminate()
-            try:
-                child.wait(10)
-            except subprocess.TimeoutExpired:
-                child.kill()
-            code = 124
-    except FileNotFoundError as e:
+        # There is no command until its owner has published the private group token.
+        if os.read(owner_fd, 1) != b"S" or interrupted:
+            reason, signum, code = "owner-disconnected", interrupted or None, 125
+            return 125
+        if time.monotonic() >= deadline:
+            print(f"devlease: {label} lease ran out, stopping the command", file=sys.stderr)
+            reason, code = "expired", 124
+            return 124
+        child = subprocess.Popen(command, pass_fds=(token_fd,))
+        started_at, started = time.time(), time.monotonic()
+        readable = selector.select(timeout=0)
+        while True:
+            result = child.poll()
+            if interrupted:
+                code = 128 + interrupted
+                reason, signum = "interrupted", interrupted
+                break
+            if readable:
+                message = os.read(owner_fd, 1)
+                detached = message == b"D" and label == "startup"
+                orphaned = not message
+                code = 0 if detached else 125
+                reason = "detached" if detached else "owner-disconnected"
+                break
+            if result is not None:
+                code = result if result >= 0 else 128 - result
+                reason = "command-exited" if result >= 0 else "command-signaled"
+                signum = -result if result < 0 else None
+                break
+            if time.monotonic() >= deadline:
+                print(f"devlease: {label} lease ran out, stopping the command", file=sys.stderr)
+                code = 124
+                reason = "expired"
+                break
+            readable = selector.select(timeout=min(.05, max(0, deadline - time.monotonic())))
+    except OSError as e:
         print(f"devlease: {e}", file=sys.stderr)
         code = 127
-    except backends.BackendError as e:
-        print(f"devlease: could not boot {lease['device']}: {e}", file=sys.stderr)
+        reason = "startup-error"
     finally:
-        pool.release(con, lease["lease"])
+        # A small typed result goes to the owning CLI, never child output or command text.
+        if result_fd is not None:
+            try:
+                os.write(result_fd, json.dumps({"reason": reason, "exit_code": code, "signal": signum,
+                         "runtime_seconds": time.monotonic() - started if started is not None else None,
+                         "started_at": started_at}).encode())
+            except OSError:
+                pass
+            finally:
+                os.close(result_fd)
+        if child and not detached:
+            # The supervisor and command share one private session/group. Its owner can
+            # kill that whole group even if this supervisor was killed first.
+            try:
+                os.killpg(os.getpgrp(), interrupted or signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                child.wait(timeout=.5)
+            except subprocess.TimeoutExpired:
+                pass
+            if orphaned:
+                os.killpg(os.getpgrp(), signal.SIGKILL)
+            # The live owner sends the final KILL before reaping this group leader.
+        selector.close()
+        os.close(owner_fd)
+        os.close(token_fd)
     return code
+
+
+def cmd_run(args) -> int:
+    """Borrow a verified ancestor lease, or own one until this command tree finishes."""
+    if not args.command:
+        print("devlease: run needs a command after --", file=sys.stderr)
+        return 2
+    con = None
+    lease, child = None, None
+    borrowed = "DEVLEASE_LEASE" in os.environ
+
+    def stop(signum, _frame):
+        raise RunInterrupted(signum)
+
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    code = None
+    run_id, outcome = None, None
+    try:
+        con = connect()
+        ttl = parse_duration(args.ttl)
+        pool.check_ttl(con, ttl)
+        lease = (pool.inherited(con, pool.Spec(args.kind, args.profile, args.os, args.device)) if borrowed
+                 else acquire(con, args, os.getpid(), run_owner=True))
+        run_id = pool.run_created(con, lease["lease"], borrowed)
+        deadline = min(time.monotonic() + ttl, time.monotonic() + lease["expires_at"] - time.time())
+        if borrowed and "DEVLEASE_RUN_DEADLINE" in os.environ:
+            try:
+                inherited_deadline = float(os.environ["DEVLEASE_RUN_DEADLINE"])
+            except ValueError:
+                inherited_deadline = float("nan")
+            if not math.isfinite(inherited_deadline):
+                raise pool.BadRequest("INHERITED_LEASE_REFUSED: invalid enclosing run deadline; "
+                                      "Next: return to the owning run")
+            deadline = min(deadline, inherited_deadline)
+        env = {**os.environ, "DEVLEASE_DEVICE": lease["id"], "DEVLEASE_SERIAL": lease["serial"],
+               "DEVLEASE_LEASE": str(lease["lease"]), "DEVLEASE_RUN_DEADLINE": str(deadline)}
+        if args.boot and not borrowed:
+            boot(con, lease)
+        device_id = con.execute("SELECT device_id FROM leases WHERE id=?", (lease["lease"],)).fetchone()[0]
+        with pool.device_lock(device_id, wait=min(1, max(0, deadline - time.monotonic()))) as lock_fd:
+            if lock_fd is None:
+                raise backends.BackendError("device operation still in progress; inspect devlease status --json")
+            child = backends.OwnedProcess(args.command, device_id, deadline, env=env)
+            with tx(con):
+                if not con.execute("SELECT 1 FROM leases WHERE id=? AND released_at IS NULL AND expires_at>?",
+                                   (lease["lease"], time.time())).fetchone():
+                    raise backends.BackendError("lease ended before command startup; acquire again")
+                child.start()
+        while not child.exited() and time.monotonic() < deadline:
+            time.sleep(min(.02, max(0, deadline - time.monotonic())))
+        if not child.exited():
+            print(f"devlease: lease {lease['lease']} ran out, stopping the command", file=sys.stderr)
+            code = 124
+            outcome = {"reason": "expired", "exit_code": 124, "signal": None}
+    except RunInterrupted as e:
+        code = 128 + e.signum
+        outcome = {"reason": "interrupted", "exit_code": code, "signal": e.signum}
+        if child and not child.exited():
+            try:
+                # Popen.send_signal() polls and can reap the leader before group cleanup.
+                os.kill(child.process.pid, e.signum)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                if not child.exited():
+                    raise
+    except backends.BackendError as e:
+        code = 1
+        outcome = {"reason": "startup-error", "exit_code": code, "signal": None}
+        target = lease["device"] if lease else args.kind
+        action = "boot" if args.boot and lease else "start device work for"
+        print(f"devlease: could not {action} {target}: {e}", file=sys.stderr)
+    finally:
+        # Repeated signals must not interrupt release between marking and reserving cleanup.
+        for sig in previous:
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            if child:
+                # Let signal/owner-pipe cleanup finish, retaining the unreaped group leader.
+                if child.pipe is not None:
+                    os.close(child.pipe)
+                    child.pipe = None
+                deadline = time.monotonic() + 2
+                while not child.exited() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                # Cleanup holds this same lock, so it cannot act on a stale process record
+                # after we reap the supervisor and allow its numeric PID to be reused.
+                with pool.device_lock(device_id, wait=30) as lock_fd:
+                    if lock_fd is None:
+                        raise backends.BackendError("owned process cleanup is still locked; retry release")
+                    result = child.finish()
+                if code is None:
+                    code = result
+            if run_id is not None:
+                detail = child.outcome if child else None
+                if outcome:
+                    detail = {"started_at": detail["started_at"] if detail else None,
+                              "runtime_seconds": detail["runtime_seconds"] if detail else None, **outcome}
+                pool.run_finished(con, run_id, detail)
+            if lease and not borrowed:
+                result = pool.release(con, lease["lease"])
+                if result["cleanup_pending"] and code == 0:
+                    code = 1
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+    return code if code >= 0 else 128 - code
 
 
 def cmd_release(args) -> int:
     con = connect()
-    emit(pool.release(con, args.lease, shutdown=not args.keep_booted))
-    return 0
+    result = pool.release(con, args.lease, shutdown=not args.keep_booted)
+    emit(result)
+    if result["cleanup_pending"] and not result["cleanup_error"]:
+        print(f"devlease: CLEANUP_PENDING: device operation for lease {args.lease} is still in progress. "
+              f"Let it finish, then retry devlease release {args.lease} and devlease status --json.", file=sys.stderr)
+    return 1 if result["cleanup_pending"] else 0
 
 
 def cmd_renew(args) -> int:
@@ -154,11 +357,29 @@ def cmd_status(args) -> int:
         l = d["lease"]
         who = "free"
         if l:
-            minutes, seconds = divmod(max(0, int(l["expires_at"] - state["now"])), 60)
-            who = f"lease #{l['id']} held by {l['holder']} for another {minutes}m {seconds}s: {l['note']}"
+            if l["cleanup_pending"]:
+                who = (f"cleanup pending for lease #{l['id']}: {l['cleanup_error'] or 'shutdown in progress'}; "
+                       f"Next: devlease release {l['id']}, then devlease status --json")
+            else:
+                minutes, seconds = divmod(max(0, int(l["expires_at"] - state["now"])), 60)
+                who = f"lease #{l['id']} held by {l['holder']} for another {minutes}m {seconds}s: {l['note']}"
         print(f"{d['kind']:8}{d['name']:34}{d['os']:6}{who}")
     for w in state["waiters"]:
         print(f"waiting: {w['kind']} {w['profile'] or ''} {w['os'] or ''} - {w['holder']}: {w['note']}")
+    return 0
+
+
+def cmd_history(args) -> int:
+    if not 1 <= args.limit <= 1000:
+        raise pool.BadRequest("--limit must be between 1 and 1000")
+    records = pool.history(connect(), args.limit)
+    if args.json:
+        emit(records)
+    else:
+        for row in records:
+            print(f"#{row['id']} {row['kind']} {row['name']} holder={row['holder']} "
+                  f"end={row['end_reason'] or 'active'} wait={row['wait_seconds']}s "
+                  f"runtime={row['runtime_seconds']}s owner={row['owner_liveness']}")
     return 0
 
 
@@ -215,7 +436,9 @@ def cmd_service(args) -> int:
 
 def cmd_hook(args) -> int:
     if args.event == "probe":
-        print("devlease: probe reached the CLI; the hook did not intercept this command", file=sys.stderr)
+        print("devlease: GUARD_NOT_VERIFIED: probe reached the CLI; the hook did not intercept "
+              "this command. Stop device work; ask for the hook to be connected to this runner, "
+              "then retry devlease hook probe as a separate tool call.", file=sys.stderr)
         return 1
     from .hook import main as hook_main
     return hook_main()
@@ -250,6 +473,11 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("status", aliases=["list"], help="the registry and who holds what")
     st.add_argument("--json", action="store_true")
     st.set_defaults(fn=cmd_status)
+
+    hist = sub.add_parser("history", help="stored lease history and events, without device inspection")
+    hist.add_argument("--json", action="store_true")
+    hist.add_argument("--limit", type=int, default=100, help="most recent leases, 1..1000 (default 100)")
+    hist.set_defaults(fn=cmd_history)
 
     q = sub.add_parser("request-device", help="ask for a device that is not in the pool")
     q.add_argument("--kind", required=True, choices=pool.KINDS)
@@ -308,5 +536,12 @@ def main(argv=None) -> int:
     except backends.BackendError as e:
         print(f"devlease: {e}", file=sys.stderr)
         return 1
+    except (sqlite3.Error, OSError) as e:
+        print(f"devlease: REGISTRY_UNAVAILABLE: {e}. Stop device work; "
+              "restore registry access, then verify with devlease status --json.", file=sys.stderr)
+        return 1
+    except ValueError as e:
+        print(f"devlease: invalid value: {e}", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         return 130

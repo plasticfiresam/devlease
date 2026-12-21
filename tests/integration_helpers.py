@@ -1,4 +1,5 @@
 """Isolated command fixtures shared by the mobile integration examples."""
+import contextlib
 import json
 import os
 import shutil
@@ -133,6 +134,12 @@ raise SystemExit(int(os.getenv("CLIENT_EXIT", "0")))
         self.assertEqual(active[0]["native_id"], device)
         self.assertEqual(str(active[0]["lease"]["id"]), record["lease"])
         self.assert_released(record["lease"])
+        if env.get("SHUTDOWN_FAIL"):
+            self.assertIn("CLEANUP_PENDING", result.stderr)
+            with contextlib.closing(sqlite3.connect(Path(self.env["DEVLEASE_DIR"]) / "devlease.db")) as con:
+                pending = con.execute("SELECT cleanup_pending FROM leases WHERE id=?",
+                                      (record["lease"],)).fetchone()
+            self.assertEqual(pending, (1,))
         status = self.run_command([sys.executable, "-m", "devlease", "status", "--json"])
         self.assertEqual(status.returncode, 0, status.stderr)
         state = json.loads(status.stdout)
@@ -141,13 +148,13 @@ raise SystemExit(int(os.getenv("CLIENT_EXIT", "0")))
         history = next(row for row in state["history"] if str(row["id"]) == record["lease"])
         self.assertEqual(history["end_reason"], "released")
         log = self.fake.with_suffix(".log").read_text().splitlines()
-        if not env.get("SHUTDOWN_FAIL"):
-            self.assertEqual(log[-2:], [f"boot {device}", f"shutdown {device}"])
+        # status retries pending cleanup with the healthy fake backend.
+        self.assertEqual(log[-2:], [f"boot {device}", f"shutdown {device}"])
         return result
 
     def assert_released(self, lease_id):
         # status reaps a dead run owner, so inspect storage before invoking it.
-        with sqlite3.connect(Path(self.env["DEVLEASE_DIR"]) / "devlease.db") as con:
+        with contextlib.closing(sqlite3.connect(Path(self.env["DEVLEASE_DIR"]) / "devlease.db")) as con:
             row = con.execute("SELECT released_at, end_reason FROM leases WHERE id=?", (lease_id,)).fetchone()
         self.assertIsNotNone(row, lease_id)
         self.assertIsNotNone(row[0], row)

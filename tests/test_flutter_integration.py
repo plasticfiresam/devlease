@@ -54,13 +54,13 @@ class FlutterIntegration(MobileFixture):
                 self.assert_run([mise, "run", "--skip-tools", f"flutter-{kind}"], kind,
                                 expected_code=7, CLIENT_EXIT="7")
 
-    def test_shutdown_failure_does_not_mask_flutter_result_or_release(self):
+    def test_shutdown_failure_reports_pending_cleanup_and_preserves_flutter_errors(self):
         for tool in ("make", "mise"):
             for kind in ("ios", "android"):
                 for code in (0, 7):
                     with self.subTest(tool=tool, kind=kind, code=code):
                         self.assert_run(self.command(tool, kind), kind,
-                                        expected_code=2 if tool == "make" and code else code,
+                                        expected_code=2 if tool == "make" else (code or 1),
                                         CLIENT_EXIT=str(code), SHUTDOWN_FAIL="1")
 
     def test_examples_accept_a_flutter_launcher_and_lease_selectors(self):

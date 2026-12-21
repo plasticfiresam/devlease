@@ -25,9 +25,37 @@ CREATE TABLE IF NOT EXISTS leases(
   acquired_at REAL NOT NULL,
   expires_at REAL NOT NULL,
   released_at REAL,
-  end_reason TEXT
+  end_reason TEXT,
+  pid_start TEXT,
+  run_owner INTEGER NOT NULL DEFAULT 0,
+  cleanup_pending INTEGER NOT NULL DEFAULT 0,
+  cleanup_shutdown INTEGER NOT NULL DEFAULT 1,
+  cleanup_error TEXT
 );
 CREATE INDEX IF NOT EXISTS leases_active ON leases(device_id) WHERE released_at IS NULL;
+CREATE TABLE IF NOT EXISTS lease_events(
+  id INTEGER PRIMARY KEY,
+  lease_id INTEGER NOT NULL REFERENCES leases(id),
+  at REAL NOT NULL,
+  event TEXT NOT NULL,
+  shutdown INTEGER,
+  run_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS lease_events_lease ON lease_events(lease_id, id);
+CREATE TABLE IF NOT EXISTS lease_runs(
+  id INTEGER PRIMARY KEY,
+  lease_id INTEGER NOT NULL REFERENCES leases(id),
+  borrowed INTEGER NOT NULL,
+  context TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  started_at REAL,
+  finished_at REAL,
+  runtime_seconds REAL,
+  reason TEXT,
+  exit_code INTEGER,
+  signal INTEGER
+);
+CREATE INDEX IF NOT EXISTS lease_runs_lease ON lease_runs(lease_id, id);
 CREATE TABLE IF NOT EXISTS waiters(
   id INTEGER PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -74,12 +102,24 @@ def state_dir() -> Path:
     return path
 
 
-def connect() -> sqlite3.Connection:
-    con = sqlite3.connect(state_dir() / "devlease.db", timeout=30, isolation_level=None)
+def connect(timeout=1.0) -> sqlite3.Connection:
+    con = sqlite3.connect(state_dir() / "devlease.db", timeout=timeout, isolation_level=None)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA busy_timeout=30000")
+    con.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
     con.executescript(SCHEMA)
+    # Additive migration: old manual leases remain manual, without invented ownership evidence.
+    additions = {"pid_start": "TEXT", "run_owner": "INTEGER NOT NULL DEFAULT 0",
+                 "cleanup_pending": "INTEGER NOT NULL DEFAULT 0",
+                 "cleanup_shutdown": "INTEGER NOT NULL DEFAULT 1", "cleanup_error": "TEXT",
+                 "wait_seconds": "REAL", "context": "TEXT"}
+    columns = {r["name"] for r in con.execute("PRAGMA table_info(leases)")}
+    if additions.keys() - columns:
+        with tx(con):
+            columns = {r["name"] for r in con.execute("PRAGMA table_info(leases)")}
+            for name, declaration in additions.items():
+                if name not in columns:
+                    con.execute(f"ALTER TABLE leases ADD COLUMN {name} {declaration}")
     return con
 
 

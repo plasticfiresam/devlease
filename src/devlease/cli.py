@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from . import backends, pool
+from . import backends, pool, retention
 from .db import DEFAULTS, connect, tx
 
 EXIT_TIMEOUT = 75   # same code as `heavy`: the wait ran out
@@ -52,6 +52,7 @@ def acquire(con, args, pid, *, run_owner=False):
         raise pool.BadRequest("--wait must be a finite nonnegative duration")
     if pid is not None and pid <= 0:
         raise pool.BadRequest("--pid must be a positive process id")
+    retention.prune_if_due(con)
     pool.sync(con, args.kind)
     context = pool.launch_context()
     wait_started = time.monotonic()
@@ -64,12 +65,15 @@ def acquire(con, args, pid, *, run_owner=False):
                                               run_owner=run_owner, context=context, wait_started=wait_started)
             if lease:
                 waiter = None
+                if args.kind == "android" and not args.boot:
+                    pool.verify_android_assignment(con, lease["lease"])
                 return lease
             remaining = deadline - time.monotonic()
-            pending = [r for r in con.execute("SELECT id FROM leases WHERE cleanup_pending=1")
-                       if r["id"] not in tried_cleanup]
+            pending = [r for r in con.execute(
+                "SELECT id FROM leases WHERE cleanup_pending=1 AND cleanup_retry_at<=?", (time.time(),))
+                if r["id"] not in tried_cleanup]
             if remaining > 0 and pending:
-                attempted = pool.shutdown_all(con, pending, timeout=min(30, remaining), spec=spec)
+                attempted = pool.shutdown_all(con, pending, source="acquire", timeout=min(30, remaining), spec=spec)
                 tried_cleanup.update(attempted)
                 if attempted:
                     continue
@@ -116,7 +120,7 @@ def cmd_acquire(args) -> int:
         try:
             boot(con, lease)
         except backends.BackendError as e:
-            pool.release(con, lease["lease"])
+            pool.release(con, lease["lease"], source="boot-failed")
             print(f"devlease: could not boot {lease['device']}: {e}", file=sys.stderr)
             return 1
     emit(lease)
@@ -318,7 +322,7 @@ def cmd_run(args) -> int:
                               "runtime_seconds": detail["runtime_seconds"] if detail else None, **outcome}
                 pool.run_finished(con, run_id, detail)
             if lease and not borrowed:
-                result = pool.release(con, lease["lease"])
+                result = pool.release(con, lease["lease"], source="run")
                 if result["cleanup_pending"] and code == 0:
                     code = 1
         finally:
@@ -349,6 +353,7 @@ def cmd_status(args) -> int:
             pool.sync(con, kind)
         except backends.BackendError:
             pass
+    pool.maintain(con, source="status")
     state = pool.state(con)
     if args.json:
         emit(state)
@@ -394,25 +399,39 @@ def cmd_request(args) -> int:
 def cmd_requests(args) -> int:
     con = connect()
     if args.action == "list":
-        emit(pool.state(con)["requests"])
+        emit(pool.requests(con))
         return 0
     emit(pool.decide(con, args.id, args.action == "approve"))
+    return 0
+
+
+def cmd_db(args) -> int:
+    con = connect()
+    if args.action == "stats":
+        emit(retention.stats(con))
+    else:
+        emit(retention.prune(con, dry_run=args.dry_run))
     return 0
 
 
 def cmd_config(args) -> int:
     con = connect()
     if args.key is None:
-        emit({k: int(con.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone()["value"])
-              if con.execute("SELECT 1 FROM settings WHERE key=?", (k,)).fetchone() else v
-              for k, v in DEFAULTS.items()})
+        settings = dict(DEFAULTS)
+        for key, value in con.execute("SELECT key, value FROM settings"):
+            if key in settings:
+                settings[key] = int(value)
+        emit(settings)
         return 0
     if args.key not in DEFAULTS:
         print(f"devlease: unknown key; known: {', '.join(DEFAULTS)}", file=sys.stderr)
         return 2
     if args.value is not None:
+        value = int(args.value)
+        if args.key == "history_retention_days" and not 1 <= value <= 36500:
+            raise pool.BadRequest("history_retention_days must be between 1 and 36500")
         with tx(con):
-            con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)", (args.key, str(int(args.value))))
+            con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)", (args.key, str(value)))
     emit({args.key: pool.cfg(con, args.key)})
     return 0
 
@@ -493,6 +512,13 @@ def build_parser() -> argparse.ArgumentParser:
     rq.add_argument("action", choices=["list", "approve", "reject"])
     rq.add_argument("id", type=int, nargs="?")
     rq.set_defaults(fn=cmd_requests)
+
+    database = sub.add_parser("db", help="inspect registry size and prune completed history")
+    actions = database.add_subparsers(dest="action", required=True)
+    actions.add_parser("stats", help="show registry counts and size")
+    prune = actions.add_parser("prune", help="delete history older than history_retention_days")
+    prune.add_argument("--dry-run", action="store_true", help="count eligible records without deleting them")
+    database.set_defaults(fn=cmd_db)
 
     c = sub.add_parser("config", help="show or change machine-wide limits")
     c.add_argument("key", nargs="?")

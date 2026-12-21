@@ -9,13 +9,15 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import backends
-from .db import cfg, state_dir, tx
+from . import backends, retention
+from .db import cfg, snapshot, state_dir, tx
 
 KINDS = ("ios", "android")
+CLEANUP_DELAYS = (5, 10, 20, 40, 80, 160, 300)
 
 
 def launch_context():
@@ -37,10 +39,10 @@ def launch_context():
     return context
 
 
-def event(con, lease_id, name, *, at=None, shutdown=None, run_id=None):
+def event(con, lease_id, name, *, at=None, shutdown=None, run_id=None, source=None):
     """Structured lifecycle facts only; never accept command text, notes or output."""
-    con.execute("INSERT INTO lease_events(lease_id, at, event, shutdown, run_id) VALUES(?,?,?,?,?)",
-                (lease_id, time.time() if at is None else at, name, shutdown, run_id))
+    con.execute("INSERT INTO lease_events(lease_id, at, event, shutdown, run_id, source) VALUES(?,?,?,?,?,?)",
+                (lease_id, time.time() if at is None else at, name, shutdown, run_id, source))
 
 
 def run_created(con, lease_id, borrowed):
@@ -69,34 +71,37 @@ def run_finished(con, run_id, outcome):
 
 def history(con, limit=100):
     """Read stored facts without syncing devices, reaping leases or attempting cleanup."""
-    # A deferred read transaction keeps all tables at one WAL snapshot without
-    # reserving the writer lock. Finish it before the slower OS observations.
-    con.execute("BEGIN")
-    try:
+    with snapshot(con):
         leases = con.execute(
             "SELECT l.*, d.name, d.kind, d.native_id FROM leases l JOIN devices d ON d.id=l.device_id "
             "ORDER BY l.id DESC LIMIT ?", (limit,)).fetchall()
-        stored = []
-        for row in leases:
-            runs = con.execute("SELECT * FROM lease_runs WHERE lease_id=? ORDER BY id", (row["id"],)).fetchall()
-            events = con.execute(
-                "SELECT id, at, event, shutdown, run_id FROM lease_events WHERE lease_id=? ORDER BY id",
-                (row["id"],)).fetchall()
-            stored.append((row, runs, events))
-    finally:
-        con.execute("ROLLBACK")
+        if not leases:
+            return []
+        # The selected leases are the newest IDs. A lower bound uses the child indexes
+        # without requiring one bind parameter per lease (the CLI allows up to 1000).
+        oldest = leases[-1]["id"]
+        runs_by_lease = defaultdict(list)
+        for run in con.execute("SELECT * FROM lease_runs WHERE lease_id>=? ORDER BY lease_id, id", (oldest,)):
+            runs_by_lease[run["lease_id"]].append(run)
+        events_by_lease = defaultdict(list)
+        for entry in con.execute(
+                "SELECT lease_id, id, at, event, shutdown, run_id FROM lease_events "
+                "WHERE lease_id>=? ORDER BY lease_id, id", (oldest,)):
+            item = dict(entry)
+            lease_id = item.pop("lease_id")
+            events_by_lease[lease_id].append(item)
     now, deadline = time.time(), time.monotonic() + 1
     records = []
     def liveness(pid, start):
         remaining = deadline - time.monotonic()
         value = alive(pid, start, timeout=min(.2, remaining)) if pid and remaining > 0 else None
         return {True: "alive", False: "dead", None: "unknown"}[value]
-    for row, stored_runs, stored_events in stored:
+    for row in leases:
         context = json.loads(row["context"]) if row["context"] else None
         if context:
             context["liveness"] = liveness(context["pid"], context["pid_start"])
         runs = []
-        for r in stored_runs:
+        for r in runs_by_lease.get(row["id"], ()):
             run = dict(r)
             run["context"] = json.loads(run["context"])
             run["context"]["liveness"] = liveness(run["context"]["pid"], run["context"]["pid_start"])
@@ -114,7 +119,7 @@ def history(con, limit=100):
                         "context": context, "owner_pid": row["pid"],
                         "owner_liveness": liveness(row["pid"], row["pid_start"]),
                         "cleanup_pending": bool(row["cleanup_pending"]),
-                        "events": [dict(e) for e in stored_events]})
+                        "events": events_by_lease[row["id"]]})
     return records
 
 
@@ -221,33 +226,69 @@ def inherited(con, spec: Spec) -> dict:
                      "or the request differs, start a separate top-level run after leaving its environment.")
 
 
-def sync(con, kind: str, force=False, backend=None) -> None:
+def _android_ports(con, backend, found, locks):
+    registered = {row["native_id"]: row for row in con.execute(
+        "SELECT id, native_id, port FROM devices WHERE kind='android' AND port IS NOT NULL")}
+    busy = {r[0] for r in con.execute("SELECT device_id FROM leases WHERE released_at IS NULL OR cleanup_pending=1")}
+    candidates = {}
+    for native_id, row in registered.items():
+        if native_id in found or row["id"] in busy:
+            continue
+        if locks.enter_context(device_lock(row["id"])) is not None and not backends.owned_groups(row["id"]):
+            candidates[row["port"]] = row["id"]
+    # A port released on an earlier scan may now belong to an external emulator.
+    # Check every prospective assignment outside SQLite, then recheck reservations in tx.
+    check = set(candidates)
+    if found.keys() - registered.keys():
+        check.update(set(range(5554, 5700, 2)) - {row["port"] for row in registered.values()})
+    idle = backend.idle_ports(check) if check else set()
+    return [(candidates[p], p) for p in idle if p in candidates], sorted(idle)
+
+
+def sync(con, kind: str, force=False, backend=None) -> float:
     """Mirror the devices the system has into the registry (at most once a minute)."""
     key = f"synced_{kind}"
     row = con.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
     if row and not force and time.time() - float(row["value"]) < 60:
-        return
-    found = (backend or backends.get(kind)).list_devices()
-    with tx(con):
-        seen = set()
-        used_ports = {r["port"] for r in con.execute("SELECT port FROM devices WHERE kind=? AND port IS NOT NULL", (kind,))}
-        for d in found:
-            seen.add(d["native_id"])
-            old = con.execute("SELECT id, port FROM devices WHERE kind=? AND native_id=?", (kind, d["native_id"])).fetchone()
-            if old:
-                con.execute("UPDATE devices SET name=?, profile=?, os=?, present=1 WHERE id=?",
-                            (d["name"], d["profile"], d["os"], old["id"]))
-                continue
-            port = None
-            if kind == "android":
-                port = next(p for p in range(5554, 5700, 2) if p not in used_ports)
-                used_ports.add(port)
-            con.execute("INSERT INTO devices(kind, native_id, name, profile, os, port) VALUES(?,?,?,?,?,?)",
-                        (kind, d["native_id"], d["name"], d["profile"], d["os"], port))
-        for row in con.execute("SELECT id, native_id FROM devices WHERE kind=?", (kind,)).fetchall():
-            if row["native_id"] not in seen:
-                con.execute("UPDATE devices SET present=0 WHERE id=?", (row["id"],))
-        con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)", (key, str(time.time())))
+        return float(row["value"]) + 60
+    backend = backend or backends.get(kind)
+    found = {d["native_id"]: d for d in backend.list_devices()}
+    with contextlib.ExitStack() as locks:
+        freed, idle = _android_ports(con, backend, found, locks) if kind == "android" else ([], [])
+        with tx(con):
+            con.executemany(
+                "UPDATE devices SET port=NULL WHERE id=? AND port=? AND NOT EXISTS "
+                "(SELECT 1 FROM leases WHERE device_id=devices.id AND (released_at IS NULL OR cleanup_pending=1))",
+                freed)
+            existing = {row["native_id"]: row for row in con.execute(
+                "SELECT id, native_id, port, present FROM devices WHERE kind=?", (kind,))}
+            used = {row["port"] for row in existing.values() if row["port"] is not None}
+            available = (p for p in idle if p not in used)
+            for native_id, d in found.items():
+                old = existing.pop(native_id, None)
+                port = old["port"] if old else None
+                if kind == "android" and port is None:
+                    port = next(available, None)
+                    if port is None:
+                        # Do not roll back discovery of unrelated, usable AVDs.
+                        # Devices without a verified port stay absent until the next scan.
+                        if not used and not idle:
+                            raise backends.BackendError("no free Android emulator ports")
+                        continue
+                con.execute("INSERT INTO devices(kind,native_id,name,profile,os,port) VALUES(?,?,?,?,?,?) "
+                            "ON CONFLICT(kind,native_id) DO UPDATE SET name=excluded.name, profile=excluded.profile, "
+                            "os=excluded.os, port=excluded.port, present=1",
+                            (kind, native_id, d["name"], d["profile"], d["os"], port))
+            con.executemany("UPDATE devices SET present=0 WHERE id=?",
+                            ((row["id"],) for row in existing.values() if row["present"]))
+            synced = time.time()
+            # Creation and discovery are separate operations. Recover an already-created
+            # device on a later scan without ever issuing a second create command.
+            con.execute("UPDATE requests SET status='created', result='ok', decided_at=? "
+                        "WHERE kind=? AND status='approved' AND created_native_id IN "
+                        "(SELECT native_id FROM devices WHERE kind=? AND present=1)", (synced, kind, kind))
+            con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)", (key, str(synced)))
+            return synced + 60
 
 
 def holder_states(con, budget=1):
@@ -302,12 +343,13 @@ def device_lock(device_id, *, wait=0):
         yield lock.fileno()
 
 
-def shutdown_all(con, ended=None, *, timeout=30, spec=None) -> set:
-    """Try each pending cleanup once, without a common transaction around backend calls."""
+def shutdown_all(con, ended=None, *, source, timeout=30, spec=None, force=False) -> set:
+    """Retry due cleanups; only an explicit release bypasses the shared backoff."""
     deadline = time.monotonic() + timeout
     candidates = con.execute(
         "SELECT l.*, d.kind, d.native_id, d.name, d.profile, d.os, d.port FROM leases l "
-        "JOIN devices d ON d.id=l.device_id WHERE l.cleanup_pending=1 ORDER BY l.id").fetchall()
+        "JOIN devices d ON d.id=l.device_id WHERE l.cleanup_pending=1 AND l.cleanup_retry_at<=? ORDER BY l.id",
+        (float("inf") if force else time.time(),)).fetchall()
     selected = None if ended is None else {r["id"] for r in ended}
     attempted = set()
     for candidate in candidates:
@@ -325,6 +367,7 @@ def shutdown_all(con, ended=None, *, timeout=30, spec=None) -> set:
                     "SELECT l.*, d.kind, d.native_id, d.port FROM leases l "
                     "JOIN devices d ON d.id=l.device_id WHERE l.id=?", (candidate["id"],)).fetchone()
                 if (not lease or not lease["cleanup_pending"] or lease["released_at"] is None
+                        or (not force and lease["cleanup_retry_at"] > time.time())
                         or lease["device_id"] != candidate["device_id"]
                         or (lease["kind"], lease["native_id"], lease["port"]) !=
                         (candidate["kind"], candidate["native_id"], candidate["port"])
@@ -340,11 +383,16 @@ def shutdown_all(con, ended=None, *, timeout=30, spec=None) -> set:
                                                         timeout=max(.001, deadline - time.monotonic()))
             except Exception as e:
                 error = str(e) or type(e).__name__
+            failed = error is not None
+            failures = lease["cleanup_failures"] + 1 if failed else 0
+            now = time.time()
+            retry_at = now + CLEANUP_DELAYS[min(failures, len(CLEANUP_DELAYS)) - 1] if failed else 0
             with tx(con):
-                con.execute("UPDATE leases SET cleanup_pending=?, cleanup_error=? WHERE id=? AND cleanup_pending=1",
-                            (int(error is not None), error, lease["id"]))
-                event(con, lease["id"], "cleanup-failed" if error else "cleanup-completed")
-            if error:
+                con.execute("UPDATE leases SET cleanup_pending=?, cleanup_error=?, cleanup_failures=?, "
+                            "cleanup_retry_at=? WHERE id=? AND cleanup_pending=1",
+                            (int(failed), error, failures, retry_at, lease["id"]))
+                event(con, lease["id"], "cleanup-failed" if failed else "cleanup-completed", at=now, source=source)
+            if failed:
                 print(f"devlease: CLEANUP_PENDING: lease {lease['id']}, {lease['native_id']}: {error}. "
                       f"Fix the backend, then retry: devlease release {lease['id']}; "
                       "verify with devlease status --json", file=sys.stderr)
@@ -386,9 +434,9 @@ def attempt(con, waiter_id, spec: Spec, ttl: float, holder: str, pid: int | None
                     if backends.owned_busy(d["id"]):
                         continue
                     lease_id = con.execute(
-                        "INSERT INTO leases(device_id, holder, pid, note, acquired_at, expires_at, pid_start, run_owner, "
-                        "wait_seconds, context) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (d["id"], holder, pid, note, now, now + ttl,
+                        "INSERT INTO leases(device_id, lease_port, holder, pid, note, acquired_at, expires_at, pid_start, "
+                        "run_owner, wait_seconds, context) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (d["id"], d["port"], holder, pid, note, now, now + ttl,
                          identity[1] if identity else None, int(run_owner),
                          max(0, time.monotonic() - wait_started) if wait_started is not None else None,
                          json.dumps(context) if context else None)).lastrowid
@@ -398,14 +446,33 @@ def attempt(con, waiter_id, spec: Spec, ttl: float, holder: str, pid: int | None
         return None, waiter_id, ended
 
 
+def verify_android_assignment(con, lease_id):
+    """Check outside the writer transaction, after reserving the device but before publishing it."""
+    device = con.execute("SELECT d.* FROM devices d JOIN leases l ON l.device_id=d.id WHERE l.id=?",
+                         (lease_id,)).fetchone()
+    try:
+        backends.get("android").verify_assignment(device)
+    except BaseException:
+        # This reservation has not reached the caller yet. Unwind even on cancellation,
+        # without shutting down an emulator whose identity could not be established.
+        release(con, lease_id, shutdown=False, source="assignment")
+        raise
+    if not con.execute("SELECT 1 FROM leases WHERE id=? AND released_at IS NULL AND expires_at>?",
+                       (lease_id, time.time())).fetchone():
+        raise backends.BackendError("lease ended during Android device verification")
+
+
 def lease_view(con, lease_id: int) -> dict:
-    row = con.execute("SELECT l.*, d.kind, d.native_id, d.name, d.profile, d.os, d.port FROM leases l "
+    # Older clients omit lease_port. Only an active lease still pins the device's current port.
+    row = con.execute("SELECT l.*, d.kind, d.native_id, d.name, d.profile, d.os, "
+                      "COALESCE(l.lease_port, CASE WHEN l.released_at IS NULL THEN d.port END) AS port FROM leases l "
                       "JOIN devices d ON d.id=l.device_id WHERE l.id=?", (lease_id,)).fetchone()
     if not row:
         raise BadRequest(f"no lease {lease_id}")
     backend = backends.get(row["kind"])
     return {"lease": row["id"], "kind": row["kind"], "device": row["name"], "id": row["native_id"],
-            "serial": backend.serial(row), "profile": row["profile"], "os": row["os"],
+            "serial": backend.serial(row) if row["kind"] != "android" or row["port"] is not None else None,
+            "profile": row["profile"], "os": row["os"],
             "expires_at": row["expires_at"], "holder": row["holder"], "released_at": row["released_at"],
             "end_reason": row["end_reason"], "cleanup_pending": bool(row["cleanup_pending"]),
             "cleanup_error": row["cleanup_error"]}
@@ -444,7 +511,7 @@ def renew(con, lease_id: int, ttl: float) -> dict:
     return lease_view(con, lease_id)
 
 
-def release(con, lease_id: int, shutdown=True) -> dict:
+def release(con, lease_id: int, shutdown=True, *, source="release") -> dict:
     now = time.time()
     with tx(con):
         row = con.execute("SELECT l.*, d.kind, d.native_id, d.port FROM leases l JOIN devices d ON d.id=l.device_id "
@@ -459,35 +526,60 @@ def release(con, lease_id: int, shutdown=True) -> dict:
             event(con, lease_id, "released", at=now, shutdown=shutdown)
         elif not shutdown and row["cleanup_pending"]:
             raise BadRequest("cleanup already started; --keep-booted cannot cancel it")
-    shutdown_all(con, [row])
+    shutdown_all(con, [row], source=source, force=source in ("release", "web"))
     return lease_view(con, lease_id)
 
 
+def maintain(con, *, source):
+    """Expire abandoned leases and retry shutdown independently of dashboard reads."""
+    # Idle servers need no writer lock. New arrivals are checked on the next pass.
+    if con.execute("SELECT 1 FROM leases WHERE released_at IS NULL UNION ALL SELECT 1 FROM waiters LIMIT 1").fetchone():
+        liveness = holder_states(con)
+        with tx(con):
+            reap(con, time.time(), liveness)
+    shutdown_all(con, source=source)
+    retention.prune_if_due(con)
+
+
+def requests(con):
+    return [dict(r) for r in con.execute(
+        "SELECT id,kind,name,profile,os,image,holder,reason,status,result,created_at,decided_at "
+        "FROM requests ORDER BY id DESC LIMIT 30")]
+
+
 def state(con) -> dict:
-    """Everything the status command and the web page show."""
-    liveness = holder_states(con)
-    now = time.time()
-    with tx(con):
-        reap(con, now, liveness)
-    shutdown_all(con)
-    devices = []
-    for d in con.execute("SELECT * FROM devices WHERE present=1 ORDER BY kind, name").fetchall():
-        lease = con.execute("SELECT * FROM leases WHERE device_id=? AND "
-                            "(released_at IS NULL OR cleanup_pending=1) ORDER BY id DESC LIMIT 1",
-                            (d["id"],)).fetchone()
-        devices.append({**dict(d), "serial": backends.get(d["kind"]).serial(d),
-                        "lease": {**dict(lease), "cleanup_pending": bool(lease["cleanup_pending"])}
-                        if lease else None})
-    return {
-        "now": now,
-        "devices": devices,
-        "waiters": [dict(w) for w in con.execute("SELECT * FROM waiters ORDER BY id")],
-        "requests": [dict(r) for r in con.execute("SELECT * FROM requests ORDER BY id DESC LIMIT 30")],
-        "history": [dict(r) for r in con.execute(
-            "SELECT l.id, l.holder, l.note, l.acquired_at, l.released_at, l.end_reason, d.name FROM leases l "
-            "JOIN devices d ON d.id=l.device_id WHERE l.released_at IS NOT NULL ORDER BY l.id DESC LIMIT 20")],
-        "limits": {k: cfg(con, k) for k in ("max_ttl", "limit_ios", "limit_android")},
-    }
+    """Read one consistent registry snapshot, without reaping or starting cleanup."""
+    with snapshot(con):
+        now = time.time()
+        devices = []
+        rows = con.execute(
+            "SELECT d.*, l.id AS lease_id, l.holder, l.pid, l.note, l.acquired_at, l.expires_at, "
+            "l.released_at, l.end_reason, l.pid_start, l.run_owner, l.cleanup_pending, l.cleanup_shutdown, "
+            "l.cleanup_error, l.wait_seconds, l.context FROM devices d LEFT JOIN ("
+            "SELECT device_id, MAX(id) AS lease_id FROM leases WHERE released_at IS NULL OR cleanup_pending=1 "
+            "GROUP BY device_id) busy ON busy.device_id=d.id LEFT JOIN leases l ON l.id=busy.lease_id "
+            "WHERE d.present=1 ORDER BY d.kind, d.name")
+        for row in rows:
+            device = {k: row[k] for k in ("id", "kind", "native_id", "name", "profile", "os", "port", "present")}
+            device["serial"] = backends.get(row["kind"]).serial(device)
+            lease = None
+            if row["lease_id"] is not None:
+                lease = {k: row[k] for k in ("holder", "pid", "note", "acquired_at", "expires_at", "released_at",
+                                             "end_reason", "pid_start", "run_owner", "cleanup_shutdown",
+                                             "cleanup_error", "wait_seconds", "context")}
+                lease.update(id=row["lease_id"], device_id=row["id"], cleanup_pending=bool(row["cleanup_pending"]))
+            device["lease"] = lease
+            devices.append(device)
+        return {
+            "now": now,
+            "devices": devices,
+            "waiters": [dict(w) for w in con.execute("SELECT * FROM waiters ORDER BY id")],
+            "requests": requests(con),
+            "history": [dict(r) for r in con.execute(
+                "SELECT l.id, l.holder, l.note, l.acquired_at, l.released_at, l.end_reason, d.name FROM leases l "
+                "JOIN devices d ON d.id=l.device_id WHERE l.released_at IS NOT NULL ORDER BY l.id DESC LIMIT 20")],
+            "limits": {k: cfg(con, k) for k in ("max_ttl", "limit_ios", "limit_android")},
+        }
 
 
 # --- creation requests ------------------------------------------------------
@@ -499,6 +591,7 @@ def _norm(text: str) -> str:
 def request_device(con, kind: str, name: str, profile: str, os_version: str, holder: str, reason: str,
                    image: str = "") -> dict:
     """An agent asks for a device that is not in the pool. Returns the request, or the existing device."""
+    retention.prune_if_due(con)
     sync(con, kind)
     for d in con.execute("SELECT * FROM devices WHERE kind=? AND present=1", (kind,)):
         if d["name"] == name:
@@ -530,19 +623,33 @@ def decide(con, req_id: int, approve: bool) -> dict:
         req = con.execute("SELECT * FROM requests WHERE id=?", (req_id,)).fetchone()
         if not req:
             raise BadRequest(f"no request {req_id}")
-        if req["status"] != "pending":
+        registering = req["status"] == "approved" and req["created_native_id"] is not None and approve
+        if req["status"] != "pending" and not registering:
             return {"status": req["status"], "request": req_id, "result": req["result"]}
         if not approve:
             con.execute("UPDATE requests SET status='rejected', decided_at=? WHERE id=?", (time.time(), req_id))
             return {"status": "rejected", "request": req_id}
-        con.execute("UPDATE requests SET status='approved', decided_at=? WHERE id=?", (time.time(), req_id))
+        if not registering:
+            con.execute("UPDATE requests SET status='approved', decided_at=? WHERE id=?", (time.time(), req_id))
+    if not registering:
+        try:
+            native_id = backends.get(req["kind"]).create(req["name"], req["profile"], req["os"], req["image"])
+        except Exception as e:
+            with tx(con):
+                con.execute("UPDATE requests SET status='failed', result=?, decided_at=? WHERE id=?",
+                            (str(e), time.time(), req_id))
+            return {"status": "failed", "request": req_id, "error": str(e)}
+        with tx(con):
+            con.execute("UPDATE requests SET created_native_id=?, result='registration pending' WHERE id=?",
+                        (native_id, req_id))
     try:
-        backends.get(req["kind"]).create(req["name"], req["profile"], req["os"], req["image"])
-    except Exception as e:
-        con.execute("UPDATE requests SET status='failed', result=? WHERE id=?", (str(e), req_id))
-        return {"status": "failed", "request": req_id, "error": str(e)}
-    sync(con, req["kind"], force=True)
-    con.execute("UPDATE requests SET status='created', result='ok' WHERE id=?", (req_id,))
-    dev = con.execute("SELECT name, native_id FROM devices WHERE kind=? AND name=?", (req["kind"], req["name"])).fetchone()
-    return {"status": "created", "request": req_id, "device": dev["name"] if dev else req["name"],
-            "id": dev["native_id"] if dev else req["name"]}
+        sync(con, req["kind"], force=True)
+    except (backends.BackendError, OSError, ValueError) as e:
+        with tx(con):
+            con.execute("UPDATE requests SET result=? WHERE id=? AND status='approved'",
+                        (f"registration pending: {e}", req_id))
+    current = con.execute("SELECT status, result, name, created_native_id FROM requests WHERE id=?",
+                          (req_id,)).fetchone()
+    if current["status"] != "created":
+        return {"status": current["status"], "request": req_id, "result": current["result"]}
+    return {"status": "created", "request": req_id, "device": current["name"], "id": current["created_native_id"]}

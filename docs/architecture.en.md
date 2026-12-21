@@ -15,13 +15,20 @@ lease limit, the request waits up to `--wait`.
 Order depends on compatibility. If the first agent needs an iPhone, a second agent can take a free
 iPad immediately. When an iPhone becomes available, the first agent has priority. Each Android
 emulator gets its own port. The same AVD never starts twice.
+When an AVD disappears, its history remains. Its port can be reused only after checking for
+leases, pending cleanup, owned processes and an occupied port pair. If adb is unavailable,
+the port stays reserved. Both ports are checked again at assignment. Before reusing a running
+emulator or stopping it, devlease checks the AVD name. A returning AVD may receive a different
+serial, but the previous lease retains its original serial.
 
 ## When a lease ends
 
 The clock starts at grant time, before boot. An explicit `release` ends the lease early. Registry
 operations also check deadlines and bound processes. Unless process death is confirmed, the lease
 remains until release or expiry. A manual lease without `--pid` outlives the `acquire` command.
-Reading [history](history.en.md) does not trigger cleanup.
+Reading [history](history.en.md), listing requests and refreshing the dashboard do not trigger cleanup.
+`devlease serve` checks leases in the background, waiting three seconds between passes. Without
+the service, `status` and device acquisition still check expiry and owner liveness.
 
 ## Nested run and ownership
 
@@ -83,6 +90,10 @@ A persistent failure does not trigger an endless retry loop. Retry rechecks the 
 device identity and absence of a newer active lease. A confirmed already stopped device succeeds;
 Android also waits for its serial to disappear after kill.
 
+After a cleanup failure, automatic retries across all clients wait five seconds initially.
+The delay doubles on repeated failures up to five minutes. The device remains unavailable until
+cleanup succeeds. After fixing the cause, `devlease release <id>` retries immediately.
+
 If the emulator console refuses the connection (`Connection refused`), devlease checks
 `adb get-state` once. Only `device … not found` for that serial confirms shutdown;
 `offline` does not.
@@ -91,7 +102,8 @@ If shutdown fails, follow the [recovery steps](troubleshooting.en.md#incomplete-
 
 ## Compatibility and limits
 
-Older databases gain fields without replacing their records. An old row without a process
+Upgrades preserve existing records and IDs. Pruned lease and request IDs are never reassigned.
+An old row without a process
 start time cannot establish inherited ownership; unknown liveness does not trigger shutdown.
 The CLI returns 1 for `REGISTRY_UNAVAILABLE`: stop device work, restore database access, then
 check `status --json` and the separate hook probe. Ancestry and locking require POSIX (`ps`,

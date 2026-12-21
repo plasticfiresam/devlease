@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -10,54 +11,85 @@ from pathlib import Path
 HOME = Path.home()
 
 
-def _out(cmd, timeout=20) -> str:
+def _out(cmd, timeout=20, *, text=True):
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+        return subprocess.run(cmd, capture_output=True, text=text, timeout=timeout).stdout
     except (OSError, subprocess.TimeoutExpired):
-        return ""
+        return "" if text else b""
 
 
-def memory() -> dict:
+def memory() -> dict | None:
     total = int(_out(["sysctl", "-n", "hw.memsize"]).strip() or 0)
     vm = _out(["vm_stat"])
+    if not total or not vm:
+        return None
     page = int(re.search(r"page size of (\d+)", vm)[1]) if "page size of" in vm else 16384
     pages = {m[1].strip(): int(m[2]) for m in re.finditer(r"^(.+?):\s+(\d+)\.", vm, re.M)}
     available = sum(pages.get(k, 0) for k in ("Pages free", "Pages inactive", "Pages speculative")) * page
-    disk = shutil.disk_usage("/System/Volumes/Data" if Path("/System/Volumes/Data").exists() else "/")
-    return {"total": total, "used": max(0, total - available) if total else 0,
-            "disk_total": disk.total, "disk_free": disk.free}
+    return {"total": total, "used": max(0, total - available)}
 
 
-def device_memory() -> dict:
-    """Resident memory (bytes) of simulator and emulator processes, keyed by UDID or AVD name."""
+def processes(limit=8):
+    """Use one process list for both RSS views. Executable names may contain spaces."""
+    # Darwin truncates ucomm to 16 bytes. Give comm room for a full path (MAXPATHLEN);
+    # ps pads in bytes, so slice the columns before decoding non-ASCII process names.
+    title = "EXEC".ljust(1024, "_") if sys.platform == "darwin" else "EXEC"
+    output = _out(["ps", "-axww", "-o", "rss=RSS", "-o", f"comm={title}", "-o", "command=ARGS"], text=False)
+    header, _, rows = output.partition(b"\n")
+    if not re.fullmatch(rb"\s*RSS\s+EXEC_*\s+ARGS\s*", header):
+        return None
+    executable, args = header.index(b"EXEC"), header.index(b"ARGS")
     usage: dict[str, int] = {}
-    for line in _out(["ps", "-axo", "rss=,command="]).splitlines():
-        rss, _, command = line.strip().partition(" ")
+    merged: dict[str, int] = {}
+    for line in rows.splitlines():
+        rss = line[:executable].strip()
         if not rss.isdigit():
             continue
-        key = None
-        m = re.search(r"CoreSimulator/Devices/([0-9A-F-]{36})/", command)
-        if m:
-            key = m[1]
-        else:
-            m = re.search(r"(?:qemu-system\S*|emulator\S*)\s.*?(?:-avd|@)\s*(\S+)", command)
-            if m and ("qemu" in command or "/emulator" in command):
-                key = m[1]
-        if key:
-            usage[key] = usage.get(key, 0) + int(rss) * 1024
-    return usage
+        size = int(rss) * 1024
+        name = os.path.basename(line[executable:args].strip()).decode(errors="replace")
+        merged[name] = merged.get(name, 0) + size
+        command = line[args:].decode(errors="replace")
+        match = re.search(r"CoreSimulator/Devices/([0-9A-F-]{36})/", command)
+        if not match:
+            match = re.search(r"(?:^|/)(?:qemu-system\S*|emulator\S*)\s.*?(?:-avd|@)\s*(\S+)", command)
+        if match:
+            key = match[1]
+            usage[key] = usage.get(key, 0) + size
+    top = [{"name": k, "rss": v} for k, v in sorted(merged.items(), key=lambda kv: -kv[1])[:limit]]
+    return usage, top
 
 
-def top_processes(limit=8) -> list:
-    rows = []
-    for line in _out(["ps", "-axo", "rss=,comm="]).splitlines():
-        rss, _, comm = line.strip().partition(" ")
-        if rss.isdigit():
-            rows.append({"name": os.path.basename(comm.strip()), "rss": int(rss) * 1024})
-    merged: dict[str, int] = {}
-    for r in rows:
-        merged[r["name"]] = merged.get(r["name"], 0) + r["rss"]
-    return [{"name": k, "rss": v} for k, v in sorted(merged.items(), key=lambda kv: -kv[1])[:limit]]
+class Metrics:
+    """One sampler per server. Never mutate a snapshot while a client serializes it."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._refresh_at = self._disk_at = 0
+        self._disk = None
+        self._sample = None
+        self._sampled_at = None
+
+    def sample(self):
+        with self._lock:
+            now = time.monotonic()
+            if now < self._refresh_at:
+                return self._sample, self._sampled_at
+            if now >= self._disk_at:
+                self._disk = shutil.disk_usage("/System/Volumes/Data" if Path("/System/Volumes/Data").exists() else "/")
+                self._disk_at = now + 30
+            ram = memory()
+            procs = processes()
+            self._refresh_at = time.monotonic() + 5
+            if ram is not None and procs is not None:
+                self._sampled_at = time.time()
+            if ram is None:
+                ram = self._sample["memory"] if self._sample else {"total": 0, "used": 0}
+            if procs is None and self._sample:
+                procs = self._sample["device_memory"], self._sample["top"]
+            usage, top = procs or ({}, [])
+            self._sample = {"memory": {**ram,
+                                       "disk_total": self._disk.total, "disk_free": self._disk.free},
+                            "device_memory": usage, "top": top}
+            return self._sample, self._sampled_at
 
 
 # --- caches -----------------------------------------------------------------

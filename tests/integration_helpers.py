@@ -140,6 +140,8 @@ raise SystemExit(int(os.getenv("CLIENT_EXIT", "0")))
                 pending = con.execute("SELECT cleanup_pending FROM leases WHERE id=?",
                                       (record["lease"],)).fetchone()
             self.assertEqual(pending, (1,))
+            retry = self.run_command([sys.executable, "-m", "devlease", "release", record["lease"]])
+            self.assertEqual(retry.returncode, 0, retry.stderr)
         status = self.run_command([sys.executable, "-m", "devlease", "status", "--json"])
         self.assertEqual(status.returncode, 0, status.stderr)
         state = json.loads(status.stdout)
@@ -148,7 +150,6 @@ raise SystemExit(int(os.getenv("CLIENT_EXIT", "0")))
         history = next(row for row in state["history"] if str(row["id"]) == record["lease"])
         self.assertEqual(history["end_reason"], "released")
         log = self.fake.with_suffix(".log").read_text().splitlines()
-        # status retries pending cleanup with the healthy fake backend.
         self.assertEqual(log[-2:], [f"boot {device}", f"shutdown {device}"])
         return result
 

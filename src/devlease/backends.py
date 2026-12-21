@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -17,6 +18,10 @@ from .db import state_dir
 
 
 class BackendError(RuntimeError):
+    pass
+
+
+class _CommandTimeout(BackendError):
     pass
 
 
@@ -252,7 +257,7 @@ def _run(cmd, timeout=120, input=None, *, lock_fd=None, already_stopped=None):
     except OSError as e:
         raise BackendError(f"could not execute {cmd[0]}: {e}") from e
     except subprocess.TimeoutExpired as e:
-        raise BackendError(f"{' '.join(cmd)} timed out after {timeout}s") from e
+        raise _CommandTimeout(f"{' '.join(cmd)} timed out after {timeout}s") from e
     if out.returncode != 0:
         if already_stopped and re.search(already_stopped, out.stderr + out.stdout):
             return None
@@ -342,8 +347,44 @@ class Android:
                           "profile": "tablet" if tablet else "phone", "os": api})
         return found
 
+    def idle_ports(self, ports):
+        """A missing AVD can still be running, including after --keep-booted."""
+        try:
+            listing = _run([sdk_tool("platform-tools", "adb"), "devices"], timeout=3)
+        except BackendError:
+            return set()
+        if not listing.startswith("List of devices attached"):
+            return set()
+        occupied = {int(p) for p in re.findall(r"^emulator-(\d+)\s", listing, re.M)}
+        idle = set()
+        for port in ports - occupied:
+            try:
+                with socket.socket() as console, socket.socket() as transport:
+                    console.bind(("127.0.0.1", port))
+                    transport.bind(("127.0.0.1", port + 1))
+            except OSError:
+                continue
+            idle.add(port)
+        return idle
+
     def serial(self, device):
         return f"emulator-{device['port']}"
+
+    def verify_assignment(self, device):
+        """An unbooted lease may target an idle pair or its own running AVD only."""
+        if device["port"] not in self.idle_ports({device["port"]}):
+            self._verify_avd(sdk_tool("platform-tools", "adb"), device, time.monotonic() + 3, None)
+
+    def _verify_avd(self, adb, device, deadline, lock_fd, *, absent=None):
+        serial = self.serial(device)
+        output = _run([adb, "-s", serial, "emu", "avd", "name"],
+                      timeout=max(.001, deadline - time.monotonic()), lock_fd=lock_fd, already_stopped=absent)
+        if output is None:
+            return False
+        name = output.partition("\n")[0].strip()
+        if name != device["native_id"]:
+            raise BackendError(f"{serial}: expected AVD {device['native_id']}, got {name or 'unknown'}")
+        return True
 
     def boot(self, device, *, lock_fd=None, timeout=300):
         adb = sdk_tool("platform-tools", "adb")
@@ -355,6 +396,7 @@ class Android:
         except BackendError:
             ready = ""
         if ready.strip() == "1":
+            self._verify_avd(adb, device, deadline, lock_fd)
             return  # release --keep-booted can leave an already running leased AVD
         emulator = sdk_tool("emulator", "emulator")
         process = OwnedProcess([emulator, "-avd", device["native_id"], "-port", str(device["port"]),
@@ -371,6 +413,7 @@ class Android:
                 except BackendError:
                     out = ""  # adb can be unavailable until this emulator has started
                 if out.strip() == "1":
+                    self._verify_avd(adb, device, deadline, lock_fd)
                     if process.finish(preserve=True) != 0:
                         raise BackendError(f"{serial} startup observer exited before boot handoff")
                     return
@@ -389,14 +432,19 @@ class Android:
 
         def serial_absent():
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise BackendError(f"{serial} did not shut down within {timeout}s")
-            return _run([adb, "-s", serial, "get-state"], timeout=remaining, lock_fd=lock_fd,
-                        already_stopped=absent) is None
+            if remaining > 0:
+                try:
+                    return _run([adb, "-s", serial, "get-state"], timeout=remaining, lock_fd=lock_fd,
+                                already_stopped=absent) is None
+                except _CommandTimeout as e:
+                    raise BackendError(f"{serial} did not shut down within {timeout}s: {e}") from e
+            raise BackendError(f"{serial} did not shut down within {timeout}s")
 
         try:
-            if _run([adb, "-s", serial, "emu", "kill"], timeout=timeout, lock_fd=lock_fd,
-                    already_stopped=absent) is None:
+            if not self._verify_avd(adb, device, deadline, lock_fd, absent=absent):
+                return
+            if _run([adb, "-s", serial, "emu", "kill"], timeout=max(.001, deadline - time.monotonic()),
+                    lock_fd=lock_fd, already_stopped=absent) is None:
                 return
         except BackendError as e:
             # A closed console alone does not prove the emulator is gone. Without a kill
@@ -455,6 +503,13 @@ class Fake:
 
     def shutdown(self, device, *, lock_fd=None, timeout=30):
         self._log(f"shutdown {device['native_id']}")
+
+    def idle_ports(self, ports):
+        return ports.difference(self._data().get("busy_ports", []))
+
+    def verify_assignment(self, device):
+        if device["port"] not in self.idle_ports({device["port"]}):
+            raise BackendError("emulator port in use by another AVD")
 
     def serial(self, device):
         return f"emulator-{device['port']}" if self.kind == "android" else device["native_id"]

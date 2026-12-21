@@ -83,6 +83,10 @@ A persistent failure does not trigger an endless retry loop. Retry rechecks the 
 device identity and absence of a newer active lease. A confirmed already stopped device succeeds;
 Android also waits for its serial to disappear after kill.
 
+If the emulator console refuses the connection (`Connection refused`), devlease checks
+`adb get-state` once. Only `device … not found` for that serial confirms shutdown;
+`offline` does not.
+
 If shutdown fails, follow the [recovery steps](troubleshooting.en.md#incomplete-release).
 
 ## Compatibility and limits

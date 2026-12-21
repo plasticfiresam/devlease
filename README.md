@@ -143,4 +143,9 @@ devlease config limit_ios 3
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
+Для изменения веб-интерфейса нужен [Bun](https://bun.sh/). В каталоге `web/` выполните
+`bun install --frozen-lockfile`, затем `bun run build`. Сохраните собранный
+`src/devlease/dashboard.html` вместе с исходниками: при установке и запуске Node.js,
+Bun и доступ к CDN не нужны. `bun test` в этом же каталоге проверяет страницу в Chrome.
+
 Лицензия: [MIT](LICENSE).

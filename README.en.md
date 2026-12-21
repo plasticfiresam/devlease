@@ -143,4 +143,9 @@ The tests exercise the CLI, hook and web service against fake devices. No mobile
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
+To edit the dashboard, install [Bun](https://bun.sh/). In `web/`, run
+`bun install --frozen-lockfile` and `bun run build`. Keep the generated
+`src/devlease/dashboard.html` with the sources: installation and runtime need
+neither Node.js, Bun nor a CDN. Run `bun test` in `web/` to exercise the page in Chrome.
+
 License: [MIT](LICENSE).

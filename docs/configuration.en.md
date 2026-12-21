@@ -56,6 +56,14 @@ example Gradle while Android Studio runs) asks for confirmation first.
 The page only offers the fixed list of caches; it takes no path or command from the browser, and
 POSTs need a custom header and a local `Host`.
 
+In **Devices**, search by name, ID, holder or task, filter by platform and copy a serial.
+**Queue** lists waiters, **Requests** lists device requests and **History** shows recent
+completed leases. Cache sizes load when you first open **Caches**. **Top processes** shows
+memory use across the whole machine.
+
+The visible page requests state three seconds after the last response. Polling pauses while
+the tab is hidden. On failure, the last snapshot stays visible with a warning.
+
 Tabs share one memory and process sample for five seconds. Disk usage is refreshed every 30 seconds,
 and devices are rescanned every minute. `Rescan devices` forces an immediate rescan.
 

@@ -4,6 +4,8 @@ import os
 import sqlite3
 from pathlib import Path
 
+SCHEMA_VERSION = 2
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices(
   id INTEGER PRIMARY KEY,
@@ -17,8 +19,9 @@ CREATE TABLE IF NOT EXISTS devices(
   UNIQUE(kind, native_id)
 );
 CREATE TABLE IF NOT EXISTS leases(
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   device_id INTEGER NOT NULL REFERENCES devices(id),
+  lease_port INTEGER,
   holder TEXT NOT NULL,
   pid INTEGER,
   note TEXT NOT NULL DEFAULT '',
@@ -30,20 +33,27 @@ CREATE TABLE IF NOT EXISTS leases(
   run_owner INTEGER NOT NULL DEFAULT 0,
   cleanup_pending INTEGER NOT NULL DEFAULT 0,
   cleanup_shutdown INTEGER NOT NULL DEFAULT 1,
-  cleanup_error TEXT
+  cleanup_error TEXT,
+  wait_seconds REAL,
+  context TEXT,
+  cleanup_failures INTEGER NOT NULL DEFAULT 0,
+  cleanup_retry_at REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS leases_active ON leases(device_id) WHERE released_at IS NULL;
+CREATE INDEX IF NOT EXISTS leases_busy ON leases(device_id) WHERE released_at IS NULL OR cleanup_pending=1;
+CREATE INDEX IF NOT EXISTS leases_released ON leases(released_at) WHERE cleanup_pending=0;
 CREATE TABLE IF NOT EXISTS lease_events(
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   lease_id INTEGER NOT NULL REFERENCES leases(id),
   at REAL NOT NULL,
   event TEXT NOT NULL,
   shutdown INTEGER,
-  run_id INTEGER
+  run_id INTEGER,
+  source TEXT
 );
 CREATE INDEX IF NOT EXISTS lease_events_lease ON lease_events(lease_id, id);
 CREATE TABLE IF NOT EXISTS lease_runs(
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   lease_id INTEGER NOT NULL REFERENCES leases(id),
   borrowed INTEGER NOT NULL,
   context TEXT NOT NULL,
@@ -68,7 +78,7 @@ CREATE TABLE IF NOT EXISTS waiters(
   since REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS requests(
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   kind TEXT NOT NULL,
   name TEXT NOT NULL,
   profile TEXT NOT NULL,
@@ -92,6 +102,7 @@ DEFAULTS = {
     "max_devices_ios": 8,     # pool size above which a creation request needs a human
     "max_devices_android": 4,
     "min_free_gb": 20,        # free disk below which a creation request needs a human
+    "history_retention_days": 14,
     "port": 7788,
 }
 
@@ -105,22 +116,54 @@ def state_dir() -> Path:
 def connect(timeout=1.0) -> sqlite3.Connection:
     con = sqlite3.connect(state_dir() / "devlease.db", timeout=timeout, isolation_level=None)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
-    con.executescript(SCHEMA)
-    # Additive migration: old manual leases remain manual, without invented ownership evidence.
-    additions = {"pid_start": "TEXT", "run_owner": "INTEGER NOT NULL DEFAULT 0",
-                 "cleanup_pending": "INTEGER NOT NULL DEFAULT 0",
-                 "cleanup_shutdown": "INTEGER NOT NULL DEFAULT 1", "cleanup_error": "TEXT",
-                 "wait_seconds": "REAL", "context": "TEXT"}
-    columns = {r["name"] for r in con.execute("PRAGMA table_info(leases)")}
-    if additions.keys() - columns:
-        with tx(con):
-            columns = {r["name"] for r in con.execute("PRAGMA table_info(leases)")}
-            for name, declaration in additions.items():
-                if name not in columns:
-                    con.execute(f"ALTER TABLE leases ADD COLUMN {name} {declaration}")
+    if con.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+        _migrate(con)
     return con
+
+
+def _migrate(con):
+    con.execute("PRAGMA journal_mode=WAL")
+    foreign_keys = con.execute("PRAGMA foreign_keys").fetchone()[0]
+    con.execute("PRAGMA foreign_keys=OFF")
+    try:
+        with tx(con):
+            # Another process may have upgraded the registry while we waited for the lock.
+            if con.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                return
+            # Rebuild only prunable tables: SQLite cannot add AUTOINCREMENT with ALTER.
+            # Copy by column name so pre-history leases retain unknown facts as NULL.
+            for statement in SCHEMA.split(";"):
+                if not statement.strip():
+                    continue
+                if "AUTOINCREMENT" in statement:
+                    table = statement.split("(", 1)[0].split()[-1]
+                    old = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+                    if old:
+                        con.execute(statement.replace(f"{table}(", f"new_{table}(", 1))
+                        fields = ",".join(r["name"] for r in con.execute(f"PRAGMA table_info(new_{table})")
+                                          if r["name"] in old)
+                        con.execute(f"INSERT INTO new_{table}({fields}) SELECT {fields} FROM {table}")
+                        con.execute(f"DROP TABLE {table}")
+                        con.execute(f"ALTER TABLE new_{table} RENAME TO {table}")
+                        continue
+                con.execute(statement)
+            con.execute("UPDATE leases SET lease_port=(SELECT port FROM devices WHERE id=leases.device_id) "
+                        "WHERE lease_port IS NULL AND device_id IN (SELECT id FROM devices WHERE kind='android')")
+            if con.execute("PRAGMA foreign_key_check").fetchone():
+                raise sqlite3.IntegrityError("inconsistent lease history")
+            con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+    finally:
+        con.execute(f"PRAGMA foreign_keys={foreign_keys}")
+
+
+@contextlib.contextmanager
+def snapshot(con: sqlite3.Connection):
+    """Keep related reads on one WAL snapshot without reserving the writer lock."""
+    con.execute("BEGIN")
+    try:
+        yield con
+    finally:
+        con.execute("ROLLBACK")
 
 
 @contextlib.contextmanager

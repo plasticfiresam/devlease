@@ -52,4 +52,22 @@ After SIGKILL the result may remain unknown even after reap confirms owner death
 a cleanup retry has its own event. Errors are event types without error text. New events/run
 records and `history` output never copy commands, `--note`, arbitrary environment variables,
 stdout/stderr or backend errors. Existing `note`/`cleanup_error` fields in status and the database
-remain compatible: keep secrets out of labels, notes and paths. Records are not deleted automatically.
+remain compatible: keep secrets out of labels, notes and paths.
+
+History is retained for 14 days by default. Completed leases are removed with their runs and
+events, as are `created`, `failed` and `rejected` requests. Active leases, unfinished runs,
+pending cleanup and unresolved requests are protected. Age starts at the latest of lease release,
+run completion and last event, or at the decision time for requests.
+
+`serve` checks in the background. Without the service, `status`, device acquisition or
+`request-device` triggers the same check. Automatic pruning runs at most once per day per registry.
+Before the first such operation on an existing registry, preview the eligible row counts:
+
+```sh
+devlease db stats
+devlease db prune --dry-run
+devlease db prune
+```
+
+The last command immediately deletes eligible records. Set the period with
+`devlease config history_retention_days 14`. SQLite may reuse freed space without shrinking the file.

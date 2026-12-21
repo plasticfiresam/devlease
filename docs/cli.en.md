@@ -101,6 +101,7 @@ not the `phone` or `tablet` filter.
 | `exists` | A device has the same name or matching model and OS. Check its details and use the returned `id`. |
 | `created` | The new device is ready. Lease it with `run` or `acquire`. |
 | `pending` | Report the `request` number to a human for approval. |
+| `approved` | If `result` says `registration pending`, the device already exists. Fix the issue and repeat `devlease requests approve <id>` or wait for discovery. This does not create another device. |
 | `failed` | Check the cause. For a missing Android image, retry with a listed local image using `--image`. |
 
 At the [pool or disk limit](configuration.en.md), a human decides in the dashboard or via

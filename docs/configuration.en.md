@@ -21,6 +21,7 @@ devlease config limit_ios 3
 | `max_devices_ios` | 8 | Pool size at which creating a simulator needs approval |
 | `max_devices_android` | 4 | Pool size at which creating an emulator needs approval |
 | `min_free_gb` | 20 | Minimum free disk space in GB for automatic creation |
+| `history_retention_days` | 14 | [History](history.en.md) retention in days, from 1 to 36500 |
 | `port` | 7788 | Dashboard port |
 
 Lease and creation limits are independent. With eight simulators on the machine, the default
@@ -51,6 +52,9 @@ example Gradle while Android Studio runs) asks for confirmation first.
 
 The page only offers the fixed list of caches; it takes no path or command from the browser, and
 POSTs need a custom header and a local `Host`.
+
+Tabs share one memory and process sample for five seconds. Disk usage is refreshed every 30 seconds,
+and devices are rescanned every minute. `Rescan devices` forces an immediate rescan.
 
 Use `devlease serve --port 8080` to override the port for one session. On macOS, install the dashboard as a LaunchAgent instead of running it in the foreground:
 

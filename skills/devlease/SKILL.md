@@ -112,8 +112,21 @@ cleanup-completed/cleanup-failed, and run-created/run-finished; `run_id` links t
 Repeated release does not duplicate lease end; each cleanup retry has its own event. No raw
 command, note, arbitrary env, stdout/stderr or backend error text enters new events/run records
 or history output. Existing status/database note and cleanup-error fields remain compatible;
-do not place secrets in labels, notes or paths. No-lease failed waits are not retained; there is
-no automatic record retention limit. History returns 0, or 2 for an invalid limit.
+do not place secrets in labels, notes or paths. No-lease failed waits are not retained.
+History returns 0, or 2 for an invalid limit.
+
+Completed leases, their runs/events and resolved requests are retained for 14 days by default.
+Pending cleanup, unfinished runs and active work are protected. Automatic pruning runs at most
+daily through the service, status, acquisition or request-device. `devlease db stats` shows counts
+and size; `devlease db prune --dry-run` previews eligible counts. `devlease db prune` deletes them
+immediately. `devlease config history_retention_days <days>` accepts 1..36500. These commands
+return 0 on success, 2 for invalid arguments and 1 for registry failure. Do not change retention
+or manually delete history without owner approval. Do not cache an Android serial across leases:
+a missing AVD's idle port can be reassigned.
+An `approved` request with `registration pending` already created the device. Restore discovery
+and run `devlease status --json` or repeat the approval, not device creation. `request-device`
+returns 1 while registration is incomplete. Even without `--boot`, Android issuance refuses an
+occupied port whose AVD identity cannot be confirmed.
 
 ### Nested runs
 
@@ -172,7 +185,10 @@ never shuts down a newer lease.
 `cleanup_pending` and `cleanup_error`; `status --json` keeps this record in `.devices[].lease`
 even though `released_at` is set. Fix the reported backend failure, confirm any hung call has
 finished, then retry `devlease release <old lease>` and `devlease status --json`. Require cleanup
-to clear before acquiring. Never delete the database or lock files, clear a lock by timeout,
+to clear before acquiring. Automatic retries share a backoff starting at 5 seconds and doubling
+up to 5 minutes. `status` respects this delay; explicit `release` retries immediately. The service
+checks leases in the background independently of dashboard reads.
+Never delete the database or lock files, clear a lock by timeout,
 or assume a process died. Each call attempts a cleanup record at most once, with a total
 30-second cleanup budget, capped by the remaining `--wait` during acquisition. A persistent
 failure respects the wait timeout. Confirmed already stopped devices succeed; Android waits

@@ -386,18 +386,29 @@ class Android:
         adb = sdk_tool("platform-tools", "adb")
         absent = rf"error: device ['\"]?{re.escape(serial)}['\"]? not found\b"
         deadline = time.monotonic() + timeout
-        if _run([adb, "-s", serial, "emu", "kill"], timeout=timeout, lock_fd=lock_fd,
-                already_stopped=absent) is None:
-            return
-        # The console acknowledges kill before the emulator exits. Do not hand its port to a
-        # new lease while the old emulator still answers, or on an ambiguous adb failure.
-        while time.monotonic() < deadline:
+
+        def serial_absent():
             remaining = deadline - time.monotonic()
-            if _run([adb, "-s", serial, "get-state"], timeout=remaining, lock_fd=lock_fd,
+            if remaining <= 0:
+                raise BackendError(f"{serial} did not shut down within {timeout}s")
+            return _run([adb, "-s", serial, "get-state"], timeout=remaining, lock_fd=lock_fd,
+                        already_stopped=absent) is None
+
+        try:
+            if _run([adb, "-s", serial, "emu", "kill"], timeout=timeout, lock_fd=lock_fd,
                     already_stopped=absent) is None:
                 return
+        except BackendError as e:
+            # A closed console alone does not prove the emulator is gone. Without a kill
+            # acknowledgement, check once rather than waiting for a shutdown we didn't start.
+            refused = f"error: could not connect to TCP port {device['port']}: Connection refused"
+            if not str(e).endswith(refused) or not serial_absent():
+                raise
+            return
+
+        # The console acknowledges kill before the emulator exits.
+        while not serial_absent():
             time.sleep(min(.1, max(0, deadline - time.monotonic())))
-        raise BackendError(f"{serial} did not shut down within {timeout}s")
 
     def create(self, name, profile, api, image=""):
         arch = "arm64-v8a" if platform.machine() == "arm64" else "x86_64"

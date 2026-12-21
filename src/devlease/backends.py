@@ -21,6 +21,10 @@ class BackendError(RuntimeError):
     pass
 
 
+class _CommandTimeout(BackendError):
+    pass
+
+
 def _group_exists(pgid):
     try:
         os.killpg(pgid, 0)
@@ -253,7 +257,7 @@ def _run(cmd, timeout=120, input=None, *, lock_fd=None, already_stopped=None):
     except OSError as e:
         raise BackendError(f"could not execute {cmd[0]}: {e}") from e
     except subprocess.TimeoutExpired as e:
-        raise BackendError(f"{' '.join(cmd)} timed out after {timeout}s") from e
+        raise _CommandTimeout(f"{' '.join(cmd)} timed out after {timeout}s") from e
     if out.returncode != 0:
         if already_stopped and re.search(already_stopped, out.stderr + out.stdout):
             return None
@@ -428,10 +432,13 @@ class Android:
 
         def serial_absent():
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise BackendError(f"{serial} did not shut down within {timeout}s")
-            return _run([adb, "-s", serial, "get-state"], timeout=remaining, lock_fd=lock_fd,
-                        already_stopped=absent) is None
+            if remaining > 0:
+                try:
+                    return _run([adb, "-s", serial, "get-state"], timeout=remaining, lock_fd=lock_fd,
+                                already_stopped=absent) is None
+                except _CommandTimeout as e:
+                    raise BackendError(f"{serial} did not shut down within {timeout}s: {e}") from e
+            raise BackendError(f"{serial} did not shut down within {timeout}s")
 
         try:
             if not self._verify_avd(adb, device, deadline, lock_fd, absent=absent):

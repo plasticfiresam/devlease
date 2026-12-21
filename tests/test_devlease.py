@@ -913,7 +913,10 @@ exit 1
         adb = sdk / "adb"
         adb.write_text("""#!/bin/sh
 if [ "$4" = avd ]; then echo Pixel_8_API_35; fi
-if [ "$3" = get-state ]; then echo device; fi
+if [ "$3" = get-state ]; then
+  if [ "$SLOW_STATE" = 1 ]; then exec sleep 5; fi
+  echo device
+fi
 exit 0
 """)
         adb.chmod(0o755)
@@ -924,11 +927,13 @@ exit 0
                 "def shutdown(device,**kw):\n kw['timeout']=.5\n return original(device,**kw)\n"
                 "backend.shutdown=shutdown;backends.get=lambda kind: backend\n"
                 "raise SystemExit(main(sys.argv[1:]))")
-        out = subprocess.run([sys.executable, "-c", code, "release", str(lease["lease"])],
-                             env=self.env, capture_output=True, text=True, timeout=2)
-        self.assertEqual(out.returncode, 1, out.stderr)
-        self.assertIn("did not shut down", out.stderr)
-        self.assertTrue(json.loads(out.stdout)["cleanup_pending"])
+        for slow in ("0", "1"):
+            with self.subTest(slow_state=slow):
+                out = subprocess.run([sys.executable, "-c", code, "release", str(lease["lease"])],
+                                     env={**self.env, "SLOW_STATE": slow}, capture_output=True, text=True, timeout=2)
+                self.assertEqual(out.returncode, 1, out.stderr)
+                self.assertIn("emulator-5554 did not shut down within 0.5s", out.stderr)
+                self.assertTrue(json.loads(out.stdout)["cleanup_pending"])
 
     def test_android_boot_timeout_reports_failure_and_stops_its_own_startup_process(self):
         # Both SDK executables are fixtures; no host SDK or real device is accessed.

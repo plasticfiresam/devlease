@@ -1,0 +1,51 @@
+[tasks.rn-ios]
+description = "Lease one iOS simulator and run the local Community CLI"
+run = '''
+if [ -n "${DEVLEASE_LEASE:-}" ]; then
+  printf '%s\n' 'already inside devlease: call the local CLI directly with DEVLEASE_SERIAL' >&2
+  exit 2
+fi
+if [ ! -x "${RN_CLI:-./node_modules/.bin/react-native}" ]; then
+  printf '%s\n' 'local React Native CLI is unavailable; no installation attempted' >&2
+  exit 127
+fi
+exec ${DEVLEASE:-devlease} run --kind ios --ttl "${DEVLEASE_TTL:-20m}" \
+  --wait "${DEVLEASE_WAIT:-20m}" ${DEVLEASE_ARGS:-} --boot --note "React Native ios" -- \
+  sh -c 'set -eu
+    serial=${DEVLEASE_SERIAL:?DEVLEASE_SERIAL must be nonempty}
+    cli=$1
+    help=$("$cli" run-ios --help) || exit $?
+    printf "%s\n" "$help" | grep -Eq -- "(^|[[:space:],])--udid([[:space:]=]|$)" || {
+      printf "%s\n" "local CLI has no --udid option" >&2
+      exit 2
+    }
+    exec "$cli" run-ios --udid "$serial" --no-packager' sh "${RN_CLI:-./node_modules/.bin/react-native}"
+'''
+
+[tasks.rn-android]
+description = "Lease one Android emulator and run the local Community CLI"
+run = '''
+if [ -n "${DEVLEASE_LEASE:-}" ]; then
+  printf '%s\n' 'already inside devlease: call the local CLI directly with DEVLEASE_SERIAL' >&2
+  exit 2
+fi
+if [ ! -x "${RN_CLI:-./node_modules/.bin/react-native}" ]; then
+  printf '%s\n' 'local React Native CLI is unavailable; no installation attempted' >&2
+  exit 127
+fi
+exec ${DEVLEASE:-devlease} run --kind android --ttl "${DEVLEASE_TTL:-20m}" \
+  --wait "${DEVLEASE_WAIT:-20m}" ${DEVLEASE_ARGS:-} --boot --note "React Native android" -- \
+  sh -c 'set -eu
+    serial=${DEVLEASE_SERIAL:?DEVLEASE_SERIAL must be nonempty}
+    cli=$1
+    help=$("$cli" run-android --help) || exit $?
+    if printf "%s\n" "$help" | grep -Eq -- "(^|[[:space:],])--device([[:space:]=]|$)"; then
+      flag=--device
+    elif printf "%s\n" "$help" | grep -Eq -- "(^|[[:space:],])--deviceId([[:space:]=]|$)"; then
+      flag=--deviceId
+    else
+      printf "%s\n" "local CLI has no exact Android device option" >&2
+      exit 2
+    fi
+    exec "$cli" run-android "$flag" "$serial" --no-packager' sh "${RN_CLI:-./node_modules/.bin/react-native}"
+'''

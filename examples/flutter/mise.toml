@@ -1,0 +1,23 @@
+[tasks.flutter-ios]
+description = "Lease an iOS simulator and run Flutter"
+run = '''
+if [ -n "${DEVLEASE_LEASE:-}" ]; then
+  printf '%s\n' 'already inside devlease: call Flutter directly with DEVLEASE_SERIAL' >&2
+  exit 2
+fi
+exec ${DEVLEASE:-devlease} run --kind ios --ttl "${DEVLEASE_TTL:-20m}" \
+  --wait "${DEVLEASE_WAIT:-20m}" ${DEVLEASE_ARGS:-} --boot --note "Flutter ios" -- \
+  sh -c 'exec "$@" run -d "$DEVLEASE_SERIAL"' sh ${FLUTTER:-flutter}
+'''
+
+[tasks.flutter-android]
+description = "Lease an Android emulator and run Flutter"
+run = '''
+if [ -n "${DEVLEASE_LEASE:-}" ]; then
+  printf '%s\n' 'already inside devlease: call Flutter directly with DEVLEASE_SERIAL' >&2
+  exit 2
+fi
+exec ${DEVLEASE:-devlease} run --kind android --ttl "${DEVLEASE_TTL:-20m}" \
+  --wait "${DEVLEASE_WAIT:-20m}" ${DEVLEASE_ARGS:-} --boot --note "Flutter android" -- \
+  sh -c 'exec "$@" run -d "$DEVLEASE_SERIAL"' sh ${FLUTTER:-flutter}
+'''

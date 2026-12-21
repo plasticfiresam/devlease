@@ -29,6 +29,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
+        (self.dir / "home").mkdir()
         self.fake = self.dir / "fake.json"
         self.fake.write_text(json.dumps(DEVICES))
         isolation_bin = self.dir / "isolation-bin"
@@ -37,13 +38,11 @@ class Base(unittest.TestCase):
             executable = isolation_bin / name
             executable.write_text("#!/bin/sh\nprintf 'host device command forbidden in tests\\n' >&2\nexit 97\n")
             executable.chmod(0o755)
-        self.env = {**os.environ, "DEVLEASE_DIR": str(self.dir / "state"), "DEVLEASE_FAKE_FILE": str(self.fake),
-                    "PYTHONPATH": str(ROOT / "src"), "DEVLEASE_HOLDER": "test", "HOME": str(self.dir),
+        self.env = {"PATH": str(isolation_bin) + os.pathsep + os.defpath, "HOME": str(self.dir / "home"),
                     "ANDROID_HOME": str(self.dir / "sdk"), "ANDROID_SDK_ROOT": str(self.dir / "sdk"),
                     "ANDROID_AVD_HOME": str(self.dir / "avds"),
-                    "PATH": str(isolation_bin) + os.pathsep + os.environ.get("PATH", "")}
-        for key in ("DEVLEASE_LEASE", "DEVLEASE_DEVICE", "DEVLEASE_SERIAL", "DEVLEASE_RUN_DEADLINE"):
-            self.env.pop(key, None)
+                    "DEVLEASE_DIR": str(self.dir / "state"), "DEVLEASE_FAKE_FILE": str(self.fake),
+                    "PYTHONPATH": str(ROOT / "src"), "DEVLEASE_HOLDER": "test"}
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -1614,34 +1613,25 @@ class Hook(Base):
 class Web(Base):
     def setUp(self):
         super().setUp()
-        environment = patch.dict(os.environ, {k: self.env[k] for k in (
-            "DEVLEASE_DIR", "DEVLEASE_FAKE_FILE", "HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT",
-            "ANDROID_AVD_HOME", "PATH")})
-        environment.start()
-        self.addCleanup(environment.stop)
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
         sys.path.insert(0, str(ROOT / "src"))
+        self.addCleanup(sys.path.remove, str(ROOT / "src"))
         from devlease import server, system
-        caches = patch("devlease.system.CACHES", {})
-        caches.start()
-        self.addCleanup(caches.stop)
-        running = patch("devlease.system.running", return_value=[])
-        self.running = running.start()
-        self.addCleanup(running.stop)
-        original_out = system._out
-        def fixture_out(command, **kw):
-            if command[:2] != ["du", "-sk"] or not Path(command[-1]).is_relative_to(self.dir):
-                raise AssertionError(f"web test attempted host inspection: {command}")
-            return original_out(command, **kw)
-        output = patch("devlease.system._out", side_effect=fixture_out)
-        output.start()
-        self.addCleanup(output.stop)
-        # Fake devices also require fake host metrics: web state must not inspect devices
-        # belonging to other sessions while exercising the HTTP boundary.
-        for name, result in (("device_memory", {}), ("top_processes", []),
-                             ("memory", {"total": 0, "used": 0, "disk_total": 0, "disk_free": 0})):
-            stub = patch(f"devlease.system.{name}", return_value=result)
-            stub.start()
-            self.addCleanup(stub.stop)
+        self.enterContext(patch.object(system, "memory", return_value={"used": 0, "total": 0, "disk_total": 0, "disk_free": 0}))
+        self.enterContext(patch.object(system, "device_memory", return_value={}))
+        self.enterContext(patch.object(system, "top_processes", return_value=[]))
+        self.running = self.enterContext(patch.object(system, "running", return_value=[]))
+        self.enterContext(patch.object(system, "CACHES", {}))
+        self.enterContext(patch.object(system, "_sizes", {}))
+        real_out = system._out
+
+        def fixture_out(command, timeout=20):
+            if (len(command) != 3 or command[:2] != ["du", "-sk"]
+                    or not Path(command[2]).resolve().is_relative_to(self.dir.resolve())):
+                raise AssertionError(f"host command forbidden in Web fixture: {command}")
+            return real_out(command, timeout=timeout)
+
+        self.enterContext(patch.object(system, "_out", side_effect=fixture_out))
         self.server = server.make_server(0)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -1678,6 +1668,13 @@ class Web(Base):
         self.assertTrue(all(d["lease"] is None for d in state["devices"]))
         self.assertEqual(json.loads(self.get("/api/caches")), [])
 
+    def test_fixture_refuses_host_commands_and_exposes_only_temp_caches(self):
+        from devlease import system
+        self.assertEqual(json.loads(self.get("/api/caches?refresh=1")), [])
+        for command in (["ps", "-axo", "command="], ["du", "-sk", "/"]):
+            with self.assertRaises(AssertionError):
+                system._out(command)
+
     def test_posts_without_the_custom_header_or_with_a_foreign_host_are_refused(self):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/sync", b"{}", method="POST")
         with self.assertRaises(urllib.error.HTTPError) as e:
@@ -1708,10 +1705,12 @@ class Web(Base):
         target = self.dir / "cache2"
         target.mkdir()
         (target / "f").write_text("x")
-        system.CACHES["busy"] = {"label": "t", "paths": [target], "busy": ["python3", "Python"], "note": ""}
+        system.CACHES["busy"] = {"label": "t", "paths": [target], "busy": ["fixture-builder"], "note": ""}
         self.addCleanup(system.CACHES.pop, "busy")
+        self.running.return_value = ["fixture-builder"]
         _, body = self.post("/api/caches/busy/clean")
         self.assertEqual(body["status"], "busy")
+        self.running.assert_called_with(["fixture-builder"])
         self.assertTrue((target / "f").exists())
         _, body = self.post("/api/caches/busy/clean", {"force": True})
         self.assertEqual(body["status"], "ok")

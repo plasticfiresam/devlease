@@ -401,8 +401,13 @@ class Lifecycle(Base):
 
     def test_service_reaps_expired_leases_without_http_requests(self):
         self.acquire("--device", "UDID-PAD", ttl=".1s")
-        service = subprocess.Popen([sys.executable, "-c", "from devlease.server import serve; serve(0)"],
-                                   env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # A local registry must start maintenance even when reverse DNS is unavailable.
+        code = ("from unittest.mock import patch\n"
+                "from devlease.server import serve\n"
+                "with patch('socket.getfqdn', side_effect=OSError('resolver unavailable')):\n"
+                "    serve(0)")
+        service = subprocess.Popen([sys.executable, "-c", code], env=self.env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.stop_process, service)
         self.wait_file(self.fake.with_suffix(".log"), service, timeout=6)
         self.assertEqual(self.log(), ["shutdown UDID-PAD"])

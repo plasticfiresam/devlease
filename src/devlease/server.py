@@ -7,6 +7,7 @@ import threading
 import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 
 from . import pool, system
 from .db import connect
@@ -92,8 +93,15 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": "not found"})
 
 
+class _LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer looks up the FQDN synchronously, delaying lease expiry if DNS stalls.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
 def make_server(port: int) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = _LoopbackServer(("127.0.0.1", port), Handler)
     server.metrics = system.Metrics()
     return server
 

@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -10,11 +11,11 @@ from pathlib import Path
 HOME = Path.home()
 
 
-def _out(cmd, timeout=20) -> str:
+def _out(cmd, timeout=20, *, text=True):
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+        return subprocess.run(cmd, capture_output=True, text=text, timeout=timeout).stdout
     except (OSError, subprocess.TimeoutExpired):
-        return ""
+        return "" if text else b""
 
 
 def memory() -> dict | None:
@@ -30,12 +31,14 @@ def memory() -> dict | None:
 
 def processes(limit=8):
     """Use one process list for both RSS views. Executable names may contain spaces."""
-    # macOS truncates a non-final comm column to the first 16 bytes of the path.
-    output = _out(["ps", "-axww", "-o", "rss=RSS", "-o", "ucomm=EXEC", "-o", "command=ARGS"])
-    header, _, rows = output.partition("\n")
-    if header.split() != ["RSS", "EXEC", "ARGS"]:
+    # Darwin truncates ucomm to 16 bytes. Give comm room for a full path (MAXPATHLEN);
+    # ps pads in bytes, so slice the columns before decoding non-ASCII process names.
+    title = "EXEC".ljust(1024, "_") if sys.platform == "darwin" else "EXEC"
+    output = _out(["ps", "-axww", "-o", "rss=RSS", "-o", f"comm={title}", "-o", "command=ARGS"], text=False)
+    header, _, rows = output.partition(b"\n")
+    if not re.fullmatch(rb"\s*RSS\s+EXEC_*\s+ARGS\s*", header):
         return None
-    executable, args = header.index("EXEC"), header.index("ARGS")
+    executable, args = header.index(b"EXEC"), header.index(b"ARGS")
     usage: dict[str, int] = {}
     merged: dict[str, int] = {}
     for line in rows.splitlines():
@@ -43,9 +46,9 @@ def processes(limit=8):
         if not rss.isdigit():
             continue
         size = int(rss) * 1024
-        name = line[executable:args].strip()
+        name = os.path.basename(line[executable:args].strip()).decode(errors="replace")
         merged[name] = merged.get(name, 0) + size
-        command = line[args:]
+        command = line[args:].decode(errors="replace")
         match = re.search(r"CoreSimulator/Devices/([0-9A-F-]{36})/", command)
         if not match:
             match = re.search(r"(?:^|/)(?:qemu-system\S*|emulator\S*)\s.*?(?:-avd|@)\s*(\S+)", command)
@@ -63,13 +66,13 @@ class Metrics:
         self._refresh_at = self._disk_at = 0
         self._disk = None
         self._sample = None
-        self.sampled_at = None
+        self._sampled_at = None
 
     def sample(self):
         with self._lock:
             now = time.monotonic()
             if now < self._refresh_at:
-                return self._sample
+                return self._sample, self._sampled_at
             if now >= self._disk_at:
                 self._disk = shutil.disk_usage("/System/Volumes/Data" if Path("/System/Volumes/Data").exists() else "/")
                 self._disk_at = now + 30
@@ -77,7 +80,7 @@ class Metrics:
             procs = processes()
             self._refresh_at = time.monotonic() + 5
             if ram is not None and procs is not None:
-                self.sampled_at = time.time()
+                self._sampled_at = time.time()
             if ram is None:
                 ram = self._sample["memory"] if self._sample else {"total": 0, "used": 0}
             if procs is None and self._sample:
@@ -86,7 +89,7 @@ class Metrics:
             self._sample = {"memory": {**ram,
                                        "disk_total": self._disk.total, "disk_free": self._disk.free},
                             "device_memory": usage, "top": top}
-            return self._sample
+            return self._sample, self._sampled_at
 
 
 # --- caches -----------------------------------------------------------------

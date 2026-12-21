@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS requests(
   reason TEXT NOT NULL,
   status TEXT NOT NULL,
   result TEXT NOT NULL DEFAULT '',
+  created_native_id TEXT,
   created_at REAL NOT NULL,
   decided_at REAL
 );

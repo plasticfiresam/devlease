@@ -1,7 +1,8 @@
 """Bound registry history without touching active work or reusing its identifiers."""
+import fcntl
 import time
 
-from .db import cfg, snapshot, tx
+from .db import cfg, snapshot, state_dir, tx
 
 DAY = 86400
 BATCH = 100
@@ -73,8 +74,15 @@ def prune_if_due(con):
 
     if not due():
         return
-    with tx(con):
+    # Serialize whole passes without holding the SQLite writer between batches.
+    # A crash releases the lock and leaves the next pass eligible for an immediate retry.
+    with (state_dir() / "prune.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
         if not due():
             return
-        con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('last_prune',?)", (str(now),))
-    prune(con)
+        prune(con)
+        with tx(con):
+            con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('last_prune',?)", (str(now),))

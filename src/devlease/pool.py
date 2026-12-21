@@ -270,7 +270,11 @@ def sync(con, kind: str, force=False, backend=None) -> float:
                 if kind == "android" and port is None:
                     port = next(available, None)
                     if port is None:
-                        raise backends.BackendError("no free Android emulator ports")
+                        # Do not roll back discovery of unrelated, usable AVDs.
+                        # Devices without a verified port stay absent until the next scan.
+                        if not used and not idle:
+                            raise backends.BackendError("no free Android emulator ports")
+                        continue
                 con.execute("INSERT INTO devices(kind,native_id,name,profile,os,port) VALUES(?,?,?,?,?,?) "
                             "ON CONFLICT(kind,native_id) DO UPDATE SET name=excluded.name, profile=excluded.profile, "
                             "os=excluded.os, port=excluded.port, present=1",
@@ -281,8 +285,8 @@ def sync(con, kind: str, force=False, backend=None) -> float:
             # Creation and discovery are separate operations. Recover an already-created
             # device on a later scan without ever issuing a second create command.
             con.execute("UPDATE requests SET status='created', result='ok', decided_at=? "
-                        "WHERE kind=? AND status='approved' AND result!='' AND name IN "
-                        "(SELECT name FROM devices WHERE kind=? AND present=1)", (synced, kind, kind))
+                        "WHERE kind=? AND status='approved' AND created_native_id IN "
+                        "(SELECT native_id FROM devices WHERE kind=? AND present=1)", (synced, kind, kind))
             con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)", (key, str(synced)))
             return synced + 60
 
@@ -448,8 +452,9 @@ def verify_android_assignment(con, lease_id):
                          (lease_id,)).fetchone()
     try:
         backends.get("android").verify_assignment(device)
-    except backends.BackendError:
-        # Never try to shut down an emulator whose identity could not be established.
+    except BaseException:
+        # This reservation has not reached the caller yet. Unwind even on cancellation,
+        # without shutting down an emulator whose identity could not be established.
         release(con, lease_id, shutdown=False, source="assignment")
         raise
     if not con.execute("SELECT 1 FROM leases WHERE id=? AND released_at IS NULL AND expires_at>?",
@@ -458,7 +463,9 @@ def verify_android_assignment(con, lease_id):
 
 
 def lease_view(con, lease_id: int) -> dict:
-    row = con.execute("SELECT l.*, d.kind, d.native_id, d.name, d.profile, d.os, l.lease_port AS port FROM leases l "
+    # Older clients omit lease_port. Only an active lease still pins the device's current port.
+    row = con.execute("SELECT l.*, d.kind, d.native_id, d.name, d.profile, d.os, "
+                      "COALESCE(l.lease_port, CASE WHEN l.released_at IS NULL THEN d.port END) AS port FROM leases l "
                       "JOIN devices d ON d.id=l.device_id WHERE l.id=?", (lease_id,)).fetchone()
     if not row:
         raise BadRequest(f"no lease {lease_id}")
@@ -535,7 +542,9 @@ def maintain(con, *, source):
 
 
 def requests(con):
-    return [dict(r) for r in con.execute("SELECT * FROM requests ORDER BY id DESC LIMIT 30")]
+    return [dict(r) for r in con.execute(
+        "SELECT id,kind,name,profile,os,image,holder,reason,status,result,created_at,decided_at "
+        "FROM requests ORDER BY id DESC LIMIT 30")]
 
 
 def state(con) -> dict:
@@ -614,7 +623,7 @@ def decide(con, req_id: int, approve: bool) -> dict:
         req = con.execute("SELECT * FROM requests WHERE id=?", (req_id,)).fetchone()
         if not req:
             raise BadRequest(f"no request {req_id}")
-        registering = req["status"] == "approved" and req["result"] and approve
+        registering = req["status"] == "approved" and req["created_native_id"] is not None and approve
         if req["status"] != "pending" and not registering:
             return {"status": req["status"], "request": req_id, "result": req["result"]}
         if not approve:
@@ -624,23 +633,23 @@ def decide(con, req_id: int, approve: bool) -> dict:
             con.execute("UPDATE requests SET status='approved', decided_at=? WHERE id=?", (time.time(), req_id))
     if not registering:
         try:
-            backends.get(req["kind"]).create(req["name"], req["profile"], req["os"], req["image"])
+            native_id = backends.get(req["kind"]).create(req["name"], req["profile"], req["os"], req["image"])
         except Exception as e:
             with tx(con):
                 con.execute("UPDATE requests SET status='failed', result=?, decided_at=? WHERE id=?",
                             (str(e), time.time(), req_id))
             return {"status": "failed", "request": req_id, "error": str(e)}
         with tx(con):
-            con.execute("UPDATE requests SET result='registration pending' WHERE id=?", (req_id,))
+            con.execute("UPDATE requests SET created_native_id=?, result='registration pending' WHERE id=?",
+                        (native_id, req_id))
     try:
         sync(con, req["kind"], force=True)
     except (backends.BackendError, OSError, ValueError) as e:
         with tx(con):
             con.execute("UPDATE requests SET result=? WHERE id=? AND status='approved'",
                         (f"registration pending: {e}", req_id))
-    dev = con.execute("SELECT name, native_id FROM devices WHERE kind=? AND name=? AND present=1",
-                      (req["kind"], req["name"])).fetchone()
-    current = con.execute("SELECT status, result FROM requests WHERE id=?", (req_id,)).fetchone()
-    if current["status"] != "created" or not dev:
+    current = con.execute("SELECT status, result, name, created_native_id FROM requests WHERE id=?",
+                          (req_id,)).fetchone()
+    if current["status"] != "created":
         return {"status": current["status"], "request": req_id, "result": current["result"]}
-    return {"status": "created", "request": req_id, "device": dev["name"], "id": dev["native_id"]}
+    return {"status": "created", "request": req_id, "device": current["name"], "id": current["created_native_id"]}

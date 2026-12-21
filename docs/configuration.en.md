@@ -2,6 +2,9 @@
 
 [devlease](../README.en.md) · [Русский](configuration.md)
 
+Upgrade the CLI and service together. Restart the service after upgrading: older processes
+do not respect the shared delay between failed shutdown attempts.
+
 Settings apply to all clients sharing a registry. Changes are stored in SQLite.
 Show all values, read one setting and change it:
 

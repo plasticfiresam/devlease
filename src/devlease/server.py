@@ -57,8 +57,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
         if self.path == "/api/state":
             data = pool.state(self.con)
-            data.update(self.server.metrics.sample())
-            return self._send(200, data, metrics_at=self.server.metrics.sampled_at)
+            metrics, sampled_at = self.server.metrics.sample()
+            data.update(metrics)
+            return self._send(200, data, metrics_at=sampled_at)
         if self.path.startswith("/api/caches"):
             fresh = "refresh=1" in self.path
             out = [{"key": k, "label": c["label"], "note": c["note"], "size": system.cache_size(k, 0 if fresh else 3600)}

@@ -208,6 +208,30 @@ echo "$LIST"
         state = json.loads(self.cli("status", "--json").stdout)
         self.assertTrue(all(d["lease"] is None for d in state["devices"]))
 
+    def test_interrupted_android_verification_releases_the_reservation_without_shutdown(self):
+        code = ("from devlease import backends, cli\n"
+                "def interrupt(*args): raise KeyboardInterrupt\n"
+                "backends.Fake.verify_assignment = interrupt\n"
+                "raise SystemExit(cli.main(['acquire', '--kind', 'android', '--ttl', '5m']))")
+        result = subprocess.run([sys.executable, "-c", code], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.log(), [])
+        lease = self.cli("acquire", "--kind", "android", "--ttl", "5m", "--wait", "0s")
+        self.assertEqual(lease.returncode, 0, lease.stderr)
+        self.assertEqual(self.log(), [])
+
+    def test_known_avd_remains_available_when_another_has_no_free_port(self):
+        self.cli("status", "--json")
+        extra = {**DEVICES["devices"][-1], "native_id": "New", "name": "New"}
+        self.fake.write_text(json.dumps({"devices": [*DEVICES["devices"], extra],
+                                         "busy_ports": list(range(5556, 5700, 2))}))
+        with contextlib.closing(sqlite3.connect(Path(self.env["DEVLEASE_DIR"]) / "devlease.db")) as con:
+            con.execute("DELETE FROM settings WHERE key='synced_android'")
+            con.commit()
+        lease = self.cli("acquire", "--kind", "android", "--device", "Pixel_8_API_35", "--ttl", "5m")
+        self.assertEqual(lease.returncode, 0, lease.stderr)
+        self.assertEqual(json.loads(lease.stdout)["serial"], "emulator-5554")
+
     def test_android_lease_reports_the_emulator_serial(self):
         out = self.cli("acquire", "--kind", "android", "--ttl", "5m")
         self.assertEqual(json.loads(out.stdout)["serial"], "emulator-5554")
@@ -1318,6 +1342,21 @@ class Retention(Base):
         with self.database() as con:
             self.assertEqual(con.execute("SELECT id FROM leases ORDER BY id").fetchall(), [(2,), (100,), (201,)])
 
+    def test_failed_prune_is_retried_on_the_next_pass(self):
+        from devlease import retention
+        self.cli("config")
+        with self.database() as con, patch.dict(os.environ, self.env):
+            con.execute("INSERT INTO requests(kind,name,profile,os,holder,reason,status,created_at,decided_at) "
+                        "VALUES('ios','old','phone','27','test','reason','rejected',1,2)")
+            con.execute("CREATE TRIGGER fail_delete BEFORE DELETE ON requests "
+                        "BEGIN SELECT RAISE(ABORT, 'busy'); END")
+            con.commit()
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "busy"):
+                retention.prune_if_due(con)
+            con.execute("DROP TRIGGER fail_delete")
+            retention.prune_if_due(con)
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
+
     def test_automatic_prune_is_daily_and_never_reuses_published_ids(self):
         first = self.acquire("--device", "UDID-PAD")
         self.cli("release", str(first["lease"]))
@@ -1620,6 +1659,20 @@ class Requests(Base):
         lease = self.cli("acquire", "--kind", "android", "--ttl", "5m", "--device", "Pixel_9_API_36")
         self.assertEqual(lease.returncode, 0, lease.stderr)
 
+    def test_registration_waits_for_the_created_udid_not_a_duplicate_name(self):
+        from devlease import backends, db, pool
+        with patch.dict(os.environ, self.env), contextlib.closing(db.connect()) as con:
+            peer = {**DEVICES["devices"][0], "name": "Twin", "native_id": "OTHER"}
+            def create(*args):
+                self.fake.write_text(json.dumps({"devices": [peer]}))
+                return "CREATED"
+            with patch.object(backends.Fake, "create", side_effect=create):
+                result = pool.request_device(con, "ios", "Twin", "New model", "29", "test", "reason")
+            self.assertEqual(result["status"], "approved")
+            self.fake.write_text(json.dumps({"devices": [peer, {**peer, "native_id": "CREATED"}]}))
+            registered = pool.decide(con, result["request"], approve=True)
+            self.assertEqual((registered["status"], registered["id"]), ("created", "CREATED"))
+
     def test_existing_device_is_returned_instead_of_a_duplicate(self):
         out = self.request("--name", "Another", "--profile", "pixel_8", "--os", "35")
         self.assertEqual(json.loads(out.stdout), {"status": "exists", "device": "Pixel_8_API_35", "id": "Pixel_8_API_35"})
@@ -1907,10 +1960,11 @@ class Metrics(Base):
         def output(cmd, **kwargs):
             commands.append(cmd[0])
             if cmd[0] == "ps":
-                return ("  RSS EXEC             ARGS\n"
-                        "   12 My Tool          emulator -avd Pixel\n"
-                        "   18 My Tool          qemu-system-arm -avd Pixel\n"
-                        f"    7 test             /CoreSimulator/Devices/{udid}/data\n")
+                return (b"  RSS EXEC                            ARGS\n"
+                        + b"   12 " + "/bin/工具 My Tool".encode().ljust(32) + b"emulator -avd Pixel\n"
+                        + b"   18 " + "/bin/工具 My Tool".encode().ljust(32) + b"qemu-system-arm -avd Pixel\n"
+                        + b"    7 " + b"/bin/devlease-worker-A".ljust(32) + f"/CoreSimulator/Devices/{udid}/data\n".encode()
+                        + b"    9 " + b"/bin/devlease-worker-B".ljust(32) + b"other\n")
             return "65536" if cmd[0] == "sysctl" else "Pages free: 1."
         metrics = system.Metrics()
         with patch.object(system, "_out", side_effect=output), patch.object(system.shutil, "disk_usage") as disk, \
@@ -1920,21 +1974,25 @@ class Metrics(Base):
             with ThreadPoolExecutor(4) as threads:
                 samples = list(threads.map(lambda _: metrics.sample(), range(8)))
             self.assertEqual(commands.count("ps"), 1)
-            self.assertEqual(samples[0]["device_memory"], {"Pixel": 30*1024, udid: 7*1024})
-            self.assertEqual(samples[0]["top"][0], {"name": "My Tool", "rss": 30*1024})
-            self.assertEqual(samples[0]["memory"]["used"], 49152)
+            first, sampled_at = samples[0]
+            self.assertTrue(all(stamp == sampled_at for _, stamp in samples))
+            self.assertEqual(first["device_memory"], {"Pixel": 30*1024, udid: 7*1024})
+            self.assertEqual(first["top"][0], {"name": "工具 My Tool", "rss": 30*1024})
+            self.assertEqual([p["name"] for p in first["top"][1:]], ["devlease-worker-B", "devlease-worker-A"])
+            self.assertEqual(first["memory"]["used"], 49152)
             clock.return_value += 6
             metrics.sample()
             self.assertEqual(commands.count("ps"), 2)
             self.assertEqual(disk.call_count, 1)
             clock.return_value += 25
-            metrics.sample()
+            _, refreshed_at = metrics.sample()
             self.assertEqual(disk.call_count, 2)
             clock.return_value += 31
             disk.return_value.free = 128
             with patch.object(system, "memory", return_value=None), \
                     patch.object(system, "processes", return_value=({"Pixel": 42}, [])):
-                partial = metrics.sample()
+                partial, stamp = metrics.sample()
+            self.assertEqual(stamp, refreshed_at)
             self.assertEqual(partial["device_memory"], {"Pixel": 42})
             self.assertEqual(partial["memory"]["used"], 49152)
             self.assertEqual(partial["memory"]["disk_free"], 128)

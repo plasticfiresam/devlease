@@ -1,11 +1,13 @@
 """Run the real CLI, hook and web service against a fake device list in a temp directory."""
 import contextlib
+import fcntl
 import json
 import os
 import re
 import select
 import shlex
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -94,6 +96,109 @@ class Base(unittest.TestCase):
     def log(self):
         p = self.fake.with_suffix(".log")
         return p.read_text().splitlines() if p.exists() else []
+
+
+class DeviceControls(Base):
+    def test_apps_require_a_running_device_and_exact_native_id(self):
+        out = self.cli("apps", "list", "--kind", "ios", "--device", "UDID-PHONE", "--json")
+        self.assertEqual(out.returncode, 2, out.stderr)
+        self.assertIn("running", out.stderr)
+        out = self.cli("apps", "list", "--kind", "ios", "--device", "iPhone", "--json")
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("native ID", out.stderr)
+
+    def fixture_apps(self):
+        apps = [{"id": "com.example.demo", "name": "Demo", "type": "user"},
+                {"id": "com.example.system", "name": "Settings", "type": "system"},
+                {"id": "com.example.unknown"}]
+        data = {"devices": [dict(d, booted=True, running_port=5554 if d["kind"] == "android" else None)
+                            for d in DEVICES["devices"]],
+                "apps": {d["native_id"]: apps for d in DEVICES["devices"]}}
+        self.fake.write_text(json.dumps(data))
+        return data
+
+    def test_cli_lists_and_uninstalls_only_confirmed_user_apps_for_both_platforms(self):
+        self.fixture_apps()
+        for kind, native_id in (("ios", "UDID-PHONE"), ("android", "Pixel_8_API_35")):
+            with self.subTest(kind=kind):
+                args = ("--kind", kind, "--device", native_id)
+                listed = self.cli("apps", "list", *args, "--json")
+                self.assertEqual(listed.returncode, 0, listed.stderr)
+                result = json.loads(listed.stdout)
+                self.assertEqual(result["native_id"], native_id)
+                self.assertEqual(result["apps"][0], {"id": "com.example.demo", "name": "Demo", "type": "user",
+                                                     "removable": True})
+                self.assertFalse(any(app["removable"] for app in result["apps"][1:]))
+                self.assertNotEqual(self.cli("apps", "uninstall", *args, "com.example.demo").returncode, 0)
+                for target in ("com.example.system", "com.example.unknown", "com.example.missing", "--wipe", "com.x;reboot"):
+                    refused = self.cli("apps", "uninstall", *args, target, "--yes")
+                    self.assertNotEqual(refused.returncode, 0)
+                removed = self.cli("apps", "uninstall", *args, "com.example.demo", "--yes")
+                self.assertEqual(removed.returncode, 0, removed.stderr)
+                remaining = json.loads(self.cli("apps", "list", *args, "--json").stdout)["apps"]
+                self.assertEqual([app["id"] for app in remaining], ["com.example.system", "com.example.unknown"])
+
+    def test_cli_refuses_leases_cleanup_and_surfaces_backend_failure(self):
+        data = self.fixture_apps()
+        lease = self.acquire("--device", "UDID-PHONE")
+        args = ("--kind", "ios", "--device", "UDID-PHONE")
+        # A copied lease environment or matching holder label is not ownership.
+        self.env["DEVLEASE_LEASE"] = str(lease["lease"])
+        out = self.cli("apps", "list", *args, "--json")
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("leased", out.stderr)
+        state = json.loads(self.cli("status", "--json").stdout)
+        device_id = next(d["id"] for d in state["devices"] if d["native_id"] == "UDID-PHONE")
+        with (Path(self.env["DEVLEASE_DIR"]) / f"device-{device_id}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            release = self.cli("release", str(lease["lease"]))
+            self.assertTrue(json.loads(release.stdout)["cleanup_pending"])
+        self.assertIn("cleanup", self.cli("apps", "list", *args, "--json").stderr)
+        other = ("--kind", "ios", "--device", "UDID-PAD")
+        data["apps_error"] = "inventory failed"
+        self.fake.write_text(json.dumps(data))
+        out = self.cli("apps", "list", *other, "--json")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("inventory failed", out.stderr)
+
+    def test_app_checks_publish_power_even_when_removal_is_refused_or_device_stopped(self):
+        self.fixture_apps()
+        args = ("--kind", "ios", "--device", "UDID-PHONE")
+        def power():
+            devices = json.loads(self.cli("status", "--json").stdout)["devices"]
+            return next(d["runtime"]["state"] for d in devices if d["native_id"] == "UDID-PHONE")
+        self.assertEqual(self.cli("apps", "list", *args).returncode, 0)
+        self.assertEqual(power(), "running")
+        self.assertEqual(self.cli("apps", "uninstall", *args, "com.example.system", "--yes").returncode, 1)
+        self.assertEqual(power(), "running")
+        self.fake.write_text(json.dumps(DEVICES))
+        self.assertEqual(self.cli("apps", "list", *args).returncode, 2)
+        self.assertEqual(power(), "off")
+
+    def test_short_lease_changes_inventory_generation_only_for_its_device(self):
+        def generations():
+            devices = json.loads(self.cli("status", "--json").stdout)["devices"]
+            return {d["native_id"]: d["last_lease_id"] for d in devices}
+        before = generations()
+        lease = self.acquire("--device", "UDID-PHONE")
+        self.assertEqual(self.cli("release", str(lease["lease"]), "--keep-booted").returncode, 0)
+        self.assertEqual(generations(), {**before, "UDID-PHONE": lease["lease"]})
+
+    def test_first_state_read_on_a_new_registry_does_not_compete_with_a_writer(self):
+        self.fake.write_text('{"devices":[]}')
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        server = self.popen("serve", "--port", str(port))
+        self.addCleanup(Lifecycle.stop_process, self, server)
+        self.assertTrue(select.select([server.stdout], [], [], 5)[0])
+        self.assertIn(f"http://127.0.0.1:{port}", server.stdout.readline())
+        db = Path(self.env["DEVLEASE_DIR"]) / "devlease.db"
+        with contextlib.closing(sqlite3.connect(db)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=3) as response:
+                state = json.load(response)
+            self.assertEqual((state["devices"], state["waiters"]), ([], []))
 
 
 class Leasing(Base):
@@ -2092,6 +2197,86 @@ class Web(Base):
         self.assertEqual(body["status"], "ok")
         self.assertTrue(target.is_dir())
         self.assertEqual(list(target.iterdir()), [])
+
+    def test_confirmation_from_before_a_short_lease_cannot_remove_the_reinstalled_app(self):
+        app = {"id": "com.demo.app", "name": "Demo", "type": "user"}
+        data = {"devices": [dict(DEVICES["devices"][0], booted=True)], "apps": {"UDID-PHONE": [app]}}
+        self.fake.write_text(json.dumps(data))
+        self.assertEqual(self.post("/api/sync")[0], 200)
+        device = json.loads(self.get("/api/state"))["devices"][0]
+        path = f"/api/devices/{device['id']}"
+        listed = self.post(path + "/apps")[1]
+        confirmed = {"app_id": app["id"], "confirm": True}
+        self.assertEqual(self.post(path + "/uninstall", confirmed)[0], 400)
+        lease = self.acquire("--device", "UDID-PHONE")
+        app["name"] = "Replacement"
+        self.fake.write_text(json.dumps(data))
+        self.assertEqual(self.cli("release", str(lease["lease"]), "--keep-booted").returncode, 0)
+        for generation in (listed["generation"], None, True):
+            with self.subTest(generation=generation):
+                status, _ = self.post(path + "/uninstall", dict(confirmed, generation=generation))
+                self.assertEqual(status, 400)
+        fresh = self.post(path + "/apps")[1]
+        self.assertEqual(fresh["apps"][0]["name"], "Replacement")
+        self.assertEqual(self.post(path + "/uninstall", dict(confirmed, generation=fresh["generation"]))[0], 200)
+        self.assertEqual(self.post(path + "/apps")[1]["apps"], [])
+
+    def test_device_controls_api_preserves_leases_and_requires_confirmation(self):
+        apps = [{"id": "com.demo.app", "name": "Demo", "type": "user"},
+                {"id": "com.demo.system", "type": "system"}, {"id": "com.demo.unknown"}]
+        data = {"devices": DEVICES["devices"], "apps": {"UDID-PHONE": apps, "Pixel_8_API_35": apps}}
+        self.fake.write_text(json.dumps(data))
+        self.assertEqual(self.post("/api/sync")[0], 200)
+        for native_id in ("UDID-PHONE", "Pixel_8_API_35"):
+            device = next(d for d in json.loads(self.get("/api/state"))["devices"] if d["native_id"] == native_id)
+            path = f"/api/devices/{device['id']}"
+            self.assertEqual(self.post(path + "/apps")[0], 400)
+            self.assertEqual(self.post(path + "/start")[0], 200)
+            state = next(d for d in json.loads(self.get("/api/state"))["devices"] if d["id"] == device["id"])
+            self.assertIsNone(state["lease"])
+            self.assertEqual(state["runtime"]["state"], "running")
+            listed = self.post(path + "/apps")[1]
+            self.assertEqual(listed["apps"][0]["id"], "com.demo.app")
+            removal = {"app_id": "com.demo.app", "confirm": True, "generation": listed["generation"]}
+            for confirm in (None, False, "true", 1):
+                self.assertEqual(self.post(path + "/uninstall", dict(removal, confirm=confirm))[0], 400)
+            for app_id in ("com.demo.system", "com.demo.unknown", "com.demo.missing", "com.demo;bad"):
+                self.assertNotEqual(self.post(path + "/uninstall", dict(removal, app_id=app_id))[0], 200)
+            status, body = self.post(path + "/uninstall", removal)
+            self.assertEqual((status, body["status"]), (200, "ok"))
+            self.assertNotIn("com.demo.app", [a["id"] for a in self.post(path + "/apps")[1]["apps"]])
+            self.assertEqual(self.post(path + "/shutdown")[0], 200)
+        lease = self.acquire("--device", "UDID-PHONE")
+        device = next(d for d in json.loads(self.get("/api/state"))["devices"] if d["native_id"] == "UDID-PHONE")
+        for action in ("start", "shutdown", "apps", "uninstall"):
+            self.assertEqual(self.post(f"/api/devices/{device['id']}/{action}",
+                                       {"lease": lease["lease"], "holder": "test", "confirm": True,
+                                        "app_id": "com.demo.app", "generation": lease["lease"]})[0], 400)
+        self.assertIsNone(next(d for d in json.loads(self.get("/api/state"))["devices"]
+                               if d["id"] == device["id"])["lease"]["released_at"])
+
+    def test_device_controls_api_reports_failure_and_unknown_runtime_without_discovering_on_get(self):
+        self.assertEqual(self.post("/api/sync")[0], 200)
+        device = next(d for d in json.loads(self.get("/api/state"))["devices"] if d["native_id"] == "UDID-PHONE")
+        path = f"/api/devices/{device['id']}"
+        self.fake.write_text(json.dumps({**DEVICES, "boot_error": "start failed"}))
+        status, body = self.post(path + "/start")
+        self.assertEqual(status, 500)
+        self.assertIn("start failed", body["error"])
+        self.fake.write_text(json.dumps(DEVICES))
+        current = next(d for d in json.loads(self.get("/api/state"))["devices"] if d["id"] == device["id"])
+        self.assertEqual(current["runtime"]["state"], "unknown")
+        self.assertIn("start failed", current["runtime"]["error"])
+        self.fake.write_text(json.dumps({**DEVICES, "runtime_error": "discovery failed"}))
+        self.assertEqual(self.post("/api/sync")[0], 500)
+        current = next(d for d in json.loads(self.get("/api/state"))["devices"] if d["id"] == device["id"])
+        self.assertEqual(current["runtime"]["state"], "unknown")
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}/start", b"{}", method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(req)
+        self.assertEqual(error.exception.code, 403)
+        error.exception.close()
+        self.assertEqual(self.post(path + "/start", headers={"Host": "foreign.example"})[0], 403)
 
     def test_request_approval_through_the_page(self):
         self.cli("config", "max_devices_android", "1")

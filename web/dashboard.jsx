@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Activity, ArrowRight, Check, Clock3, Copy, Database, HardDrive, History,
@@ -90,7 +90,7 @@ function Records({ name, headings, empty, children, className }) {
   </Table>
 }
 
-function CopySerial({ serial }) {
+function CopySerial({ serial, label }) {
   const [copied, setCopied] = useState(false)
   useEffect(() => {
     if (!copied) return
@@ -102,7 +102,7 @@ function CopySerial({ serial }) {
     catch { window.prompt('Copy the serial or ID:', serial) }
   }
   return <button className="serial" title={serial} aria-label={`Copy ${serial}`} onClick={copy}>
-    <code>{serial}</code>{copied ? <Check size={13} className="text-emerald-600" /> : <Copy size={12} />}
+    {label && <span>{label}:</span>}<code>{serial}</code>{copied ? <Check size={13} className="text-emerald-600" /> : <Copy size={12} />}
   </button>
 }
 
@@ -116,42 +116,148 @@ function TimeLeft({ deadline }) {
   return seconds > 0 ? <span className="inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums"><Clock3 size={14} />{Math.floor(seconds / 60)}m {seconds % 60}s</span> : 'Expired'
 }
 
-const DeviceRow = memo(function DeviceRow({ name, kind, profile, os, serial, memory, leaseId, holder, note, deadline, pending, error, busy, run }) {
+function AppsDialog({ device, unavailable, close, refresh }) {
+  const dialog = useRef(null)
+  const generation = useRef(0)
+  const [inventory, setInventory] = useState(null)
+  const apps = inventory?.apps
+  const [query, setQuery] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [removing, setRemoving] = useState('')
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const load = useCallback(async (signal) => {
+    const version = ++generation.current
+    setLoading(true)
+    setError('')
+    try {
+      const result = await api(`devices/${device.id}/apps`, {}, signal)
+      if (version === generation.current) setInventory(result)
+    } catch (e) {
+      if (!signal?.aborted && version === generation.current) { setInventory(null); setError(e.message) }
+    } finally {
+      if (version === generation.current) setLoading(false)
+    }
+  }, [device.id])
+  useEffect(() => {
+    const controller = new AbortController()
+    dialog.current.showModal()
+    if (!unavailable) load(controller.signal)
+    return () => { controller.abort(); generation.current++ }
+  }, [load, unavailable])
+  async function uninstall(app) {
+    if (!window.confirm(`Uninstall ${app.name || app.id} (${app.id}) from ${device.name} (${device.native_id})?\n\nThis permanently deletes the app and its data on this device.`)) return
+    const version = generation.current
+    setRemoving(app.id)
+    setError('')
+    setMessage('')
+    try {
+      await api(`devices/${device.id}/uninstall`, { app_id: app.id, confirm: true, generation: inventory.generation })
+      if (version !== generation.current) return
+      setMessage(`Uninstalled ${app.id}.`)
+      await load()
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setRemoving('')
+      refresh()
+    }
+  }
+  const search = query.trim().toLowerCase()
+  const matches = apps?.filter(app => [app.name, app.id].some(value => value?.toLowerCase().includes(search))) ?? []
+  return <dialog ref={dialog} className="popup apps-popup bg-card p-5" aria-labelledby="apps-title" onCancel={close}>
+    <div className="flex items-start justify-between gap-3">
+      <div><h2 id="apps-title" className="text-lg font-semibold">Installed apps</h2>
+        <p className="text-sm text-muted-foreground wrap-anywhere">{device.name}{device.name !== device.native_id && ` · ${device.native_id}`}</p></div>
+      <button className="icon-btn" aria-label="Close apps" onClick={close}><X size={16} /></button>
+    </div>
+    <p className="my-3 text-xs text-muted-foreground">Only user apps can be removed. Uninstalling deletes their data. System and unclassified apps are protected.</p>
+    <div className="flex flex-wrap gap-2 my-3">
+      <label className="search grow"><Search size={16} /><input type="search" aria-label="Search installed apps" placeholder="Search app names or IDs…" value={query} onChange={e => setQuery(e.target.value)} /></label>
+      <button className="btn" disabled={loading || !!removing || unavailable} onClick={() => load()}>Refresh apps</button>
+    </div>
+    {unavailable && <p className="notice" role="alert">This device is no longer running and free. Close this window and check its current state.</p>}
+    {error && <p className="notice" role="alert">{error}</p>}
+    {message && <p role="status" className="my-3 teal">{message}</p>}
+    {loading && <p role="status" className="my-3 text-muted-foreground">Loading apps…</p>}
+    {!loading && apps && !matches.length && <p className="py-5 text-muted-foreground">{apps.length ? 'No matching apps.' : 'No installed apps found.'}</p>}
+    <ul className="app-list">{matches.map(app => {
+      const removable = app.type === 'user' && app.removable
+      return <li key={app.id} className="flex items-center justify-between gap-3 border-t py-3">
+        <div className="min-w-0 wrap-anywhere"><div className="font-medium">{app.name || app.id}</div>
+          {app.name && <code className="text-xs text-muted-foreground">{app.id}</code>}
+          <div className="text-xs text-muted-foreground">{app.type === 'system' ? 'System · protected' : !removable ? 'Unknown · protected' : 'User app'}</div></div>
+        <button className="btn small" disabled={!removable || loading || !!removing || unavailable} aria-label={`Uninstall ${app.id}`} onClick={() => uninstall(app)}>
+          {removing === app.id ? 'Uninstalling…' : 'Uninstall'}</button>
+      </li>
+    })}</ul>
+  </dialog>
+}
+
+const DeviceRow = memo(function DeviceRow({ id, nativeId, name, kind, profile, os, serial, runtimeState, runtimeSerial, runtimeError, memory, leaseId, holder, note, deadline, pending, error, busy, deviceBusy, run, openApps, stale }) {
   const Icon = profile === 'tablet' ? Tablet : Smartphone
+  const blocked = !!leaseId || deviceBusy || stale
   return <TableRow>
     <TableCell className="identity"><div className="flex items-center gap-3">
       <span className={`device-icon ${kind === 'ios' ? 'blue' : 'teal'}`}><Icon size={19} /></span>
-      <div className="min-w-0"><div className="font-medium wrap-anywhere">{name}</div><CopySerial serial={serial} /></div>
+      <div className="min-w-0"><div className="font-medium wrap-anywhere">{name}</div>
+        {kind === 'android' && nativeId !== name && <CopySerial serial={nativeId} label="AVD" />}
+        {kind === 'android' && runtimeSerial && <CopySerial serial={runtimeSerial} label="Running" />}
+        {(kind !== 'android' || runtimeSerial !== serial) && <CopySerial serial={serial} label={kind === 'android' ? 'Assigned' : null} />}
+      </div>
     </div></TableCell>
     <TableCell className="platform">{platform(kind)} {os}</TableCell>
-    <TableCell className="status"><span className={`badge ${pending ? 'bad' : leaseId ? 'held' : 'ok'}`}><i />{pending ? 'Cleanup pending' : leaseId ? 'Leased' : 'Free'}</span></TableCell>
+    <TableCell className="power">
+      <span className={`badge ${runtimeState === 'running' ? 'blue' : ''}`} title={runtimeError || 'Last observed device power state'}>
+        {runtimeState === 'running' ? 'Running' : runtimeState === 'off' ? 'Off' : 'Unknown'}</span>
+    </TableCell>
+    <TableCell className="status">
+      <span className={`badge ${pending ? 'bad' : leaseId ? 'held' : 'ok'}`}><i />{pending ? 'Cleanup pending' : leaseId ? 'Leased' : 'Free'}</span>
+    </TableCell>
     <TableCell className="holder wrap-anywhere">{holder || '—'}{note && <p className="text-xs text-muted-foreground">{note}</p>}
       {error && <p className="text-xs text-destructive">{error}</p>}</TableCell>
     <TableCell className="ram whitespace-nowrap tabular-nums">{mb(memory)}</TableCell>
     <TableCell className="remaining">{leaseId && !pending ? <TimeLeft key={leaseId} deadline={deadline} /> : '—'}</TableCell>
-    <TableCell className="action">{leaseId && <button key={leaseId} className="btn small" disabled={busy}
-      onClick={() => run(`lease-${leaseId}`, () => api(`leases/${leaseId}/release`, {}))}>
-      {busy && <LoaderCircle className="animate-spin" />}{pending ? 'Retry' : 'Release'}
-    </button>}</TableCell>
+    <TableCell className="action"><div className="device-actions">
+      <button className="btn small" disabled={blocked || runtimeState !== 'off'} onClick={() => run(`device-${id}`, async () => {
+        await api(`devices/${id}/start`, {})
+        return { message: `Started ${name}. It remains free; normal idle shutdown still applies.` }
+      })}>{deviceBusy && <LoaderCircle className="animate-spin" />}Start</button>
+      <button className="btn small" disabled={blocked || runtimeState !== 'running'} onClick={() => run(`device-${id}`, async () => {
+        await api(`devices/${id}/shutdown`, {})
+        return { message: `Shut down ${name}.` }
+      })}>Shut down</button>
+      <button className="btn small" disabled={blocked || runtimeState !== 'running'} onClick={() => openApps(id)}>Apps</button>
+      {leaseId && <button key={leaseId} className="btn small" disabled={busy}
+        onClick={() => run(`lease-${leaseId}`, () => api(`leases/${leaseId}/release`, {}))}>
+        {busy && <LoaderCircle className="animate-spin" />}{pending ? 'Retry' : 'Release'}
+      </button>}
+    </div></TableCell>
   </TableRow>
 })
 
-function Devices({ state, actions }) {
+function Devices({ state, actions, stale, refresh }) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
+  const [appsId, setAppsId] = useState(null)
+  const selected = appsId === null ? null : state.devices.find(d => d.id === appsId)
+  const unavailable = stale || !selected || !!selected.lease || selected.runtime?.state !== 'running'
+  const openApps = useCallback(id => setAppsId(id), [])
   const search = query.trim().toLowerCase()
   const { devices, device_memory, limits } = state
   const matches = devices.filter(d => (filter === 'all' || d.kind === filter) && (!search ||
-    [d.name, d.native_id, d.serial, d.lease?.holder, d.lease?.note].some(text => text?.toLowerCase().includes(search))))
+    [d.name, d.native_id, d.serial, d.runtime?.serial, d.lease?.holder, d.lease?.note].some(text => text?.toLowerCase().includes(search))))
   return <Card>
     <CardHeader>
       <label className="search"><Search size={16} /><input type="search" placeholder="Search devices or holders…" aria-label="Search devices or holders" value={query} onChange={e => setQuery(e.target.value)} /></label>
       <div className="filters" role="group" aria-label="Platform">{['all', 'ios', 'android'].map(kind =>
         <button key={kind} aria-pressed={kind === filter} onClick={() => setFilter(kind)}>{kind === 'all' ? 'All' : platform(kind)}</button>)}</div>
     </CardHeader>
-    <Records name="Devices" className="devices" headings={['Device', 'Platform', 'Status', 'Holder / task', 'Memory', 'Time left', 'Action']}
+    <Records name="Devices" className="devices" headings={['Device', 'Platform', 'Power', 'Lease', 'Holder / task', 'Memory', 'Time left', 'Actions']}
       empty={devices.length ? 'No matching devices. Try a different name or platform.' : 'No devices found. Rescan to discover installed simulators and emulators.'}>
-      {matches.map(d => <DeviceRow key={d.id} name={d.name} kind={d.kind} profile={d.profile} os={d.os} serial={d.serial}
+      {matches.map(d => <DeviceRow key={d.id} id={d.id} nativeId={d.native_id} name={d.name} kind={d.kind} profile={d.profile} os={d.os} serial={d.serial}
+        runtimeState={stale ? 'unknown' : d.runtime?.state || 'unknown'} runtimeSerial={!stale && d.runtime?.state === 'running' ? d.runtime.serial : null} runtimeError={d.runtime?.error}
+        stale={stale} deviceBusy={actions.busy.has(`device-${d.id}`)} openApps={openApps}
         memory={device_memory[d.native_id] ?? device_memory[d.name]} leaseId={d.lease?.id} holder={d.lease?.holder}
         note={d.lease?.note} deadline={d.lease && state.receivedAt + (d.lease.expires_at - state.now) * 1000} pending={d.lease?.cleanup_pending}
         error={d.lease?.cleanup_error} busy={actions.busy.has(`lease-${d.lease?.id}`)} run={actions.run} />)}
@@ -160,6 +266,9 @@ function Devices({ state, actions }) {
       <span>{matches.length} of {devices.length} devices</span>
       <span className="flex items-center gap-2"><SlidersHorizontal size={14} />Limits: {limits.limit_ios} iOS · {limits.limit_android} Android · {Math.round(limits.max_ttl / 60)} min per lease</span>
     </footer>
+    {appsId !== null && <AppsDialog key={`${appsId}:${selected?.last_lease_id}:${unavailable ? 'blocked' : selected.runtime.serial}`}
+      device={selected || { id: appsId, name: 'Removed device', native_id: 'Unavailable' }} unavailable={unavailable}
+      close={() => setAppsId(null)} refresh={refresh} />}
   </Card>
 }
 
@@ -268,7 +377,7 @@ function Dashboard() {
         </button>
       </div>
       {error && <div className="notice" role="alert">{error} {state && 'Showing the last known state.'}<button onClick={refresh}>Retry</button></div>}
-      {actions.message && <div className="notice" role="alert">{actions.message}<button aria-label="Dismiss" onClick={actions.dismiss}><X size={16} /></button></div>}
+      {actions.message && <div className={`notice ${actions.failed ? '' : 'success'}`} role={actions.failed ? 'alert' : 'status'}>{actions.message}<button aria-label="Dismiss" onClick={actions.dismiss}><X size={16} /></button></div>}
       {!state && !error && <p role="status" className="flex items-center gap-2"><LoaderCircle className="animate-spin" />Loading devices…</p>}
       {state && <>
         <Summary state={state} />
@@ -276,7 +385,7 @@ function Dashboard() {
           <button key={name} aria-current={panel === name ? 'page' : undefined} onClick={() => setPanel(name)}>
             <Icon size={16} />{name}{counts[name] > 0 && <span>{counts[name]}</span>}
           </button>)}</nav>
-        <div hidden={panel !== 'Devices'}><Devices state={state} actions={actions} /></div>
+        <div hidden={panel !== 'Devices'}><Devices state={state} actions={actions} stale={!!error} refresh={refresh} /></div>
         <Caches active={panel === 'Caches'} />
         {panel !== 'Caches' && panel !== 'Devices' && <ActivityTable panel={panel} state={state} actions={actions} />}
       </>}

@@ -113,7 +113,17 @@ devlease serve
 ```
 
 Open [127.0.0.1:7788](http://127.0.0.1:7788) to see devices, leases, the queue, memory use and
-free disk space. Approve device requests or clean caches for Xcode, Gradle and other tools.
+free disk space. Lease availability (Free/Leased/Cleanup pending) is separate from actual runtime
+(Running/Off/Unknown). Runtime discovery refreshes in the background about every 30 seconds;
+failed or stale observations are Unknown, not Off.
+
+Start or shut down a free device, or open **Apps** on a running free device to search installed
+apps and uninstall a user app after confirming its exact ID, device and data loss. System and
+unclassified apps are protected. Controls never end a lease; leased devices and pending cleanup
+are blocked. A manual start leaves the device running and free, subject to normal idle shutdown.
+[CLI app commands](docs/cli.en.md#installed-apps) provide the same safeguards.
+
+Approve device requests or clean caches for Xcode, Gradle and other tools.
 On macOS, `devlease service install` starts the dashboard automatically at login.
 
 ## Configuration

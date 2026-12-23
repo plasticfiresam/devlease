@@ -109,6 +109,9 @@ At the [pool or disk limit](configuration.en.md), a human decides in the dashboa
 `devlease requests reject <id>`. If no suitable Android image is installed, devlease shows
 a `sdkmanager` command for a human to run. It does not download images.
 
+Exit code `0` from `requests approve` means the decision was processed. Check `status` in the
+JSON response: creation can still return `failed`. For `request-device`, `failed` exits `1`.
+
 ## Other commands
 
 - [`config`, `serve`, `service install` and `service uninstall`](configuration.en.md) — settings and dashboard.

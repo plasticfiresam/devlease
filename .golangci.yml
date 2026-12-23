@@ -1,0 +1,47 @@
+version: '2'
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+
+linters:
+  default: standard
+  enable:
+    - errorlint
+    - gocritic
+    - gocyclo
+    - godoclint
+    - revive
+  settings:
+    gocyclo:
+      min-complexity: 26
+    godoclint:
+      # revive's exported rule skips package main; require-doc covers commands.
+      default: basic
+      enable: [require-doc, require-pkg-doc]
+    revive:
+      enable-default-rules: false
+      rules:
+        - name: exported
+          arguments: [checkPrivateReceivers]
+        - name: package-comments
+        - name: error-return
+        - name: error-naming
+        - name: context-as-argument
+    errcheck:
+      # No buffered output is committed by read cursors or advisory locks.
+      exclude-functions:
+        - '(*os.File).Close'
+        - '(*database/sql.Rows).Close'
+        - '(*database/sql.DB).Close'
+        - 'fmt.Fprintf(*os.File)'
+        - 'fmt.Fprintln(*os.File)'
+  exclusions:
+    rules:
+      - path: _test\.go$
+        linters: [gocyclo, godoclint]
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

@@ -102,7 +102,11 @@ Disk usage refreshes on demand at most every 30 seconds, independently of the
 [memory interval](#memory-monitoring). Devices are rescanned every minute. `Rescan devices`
 forces an immediate rescan.
 
-Use `devlease serve --port 8080` to override the port for one session. On macOS, install the dashboard as a LaunchAgent instead of running it in the foreground:
+Use `devlease serve --port 8080` to override the port for one session. `--port 0` reads the
+configured port, just like omitting the flag. If the registry has `port 0`, the OS picks a
+free port. The first output line shows the address.
+
+On macOS, install the dashboard as a LaunchAgent instead of running it in the foreground:
 
 ```sh
 devlease service install --port 7788

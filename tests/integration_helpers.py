@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+DEVLEASE_BIN = Path(os.environ.get("DEVLEASE_BIN", ROOT / "devlease"))
 DEVICES = {"devices": [
     {"kind": "ios", "native_id": "UDID-FLUTTER", "name": "Flutter iPhone",
      "profile": "phone", "os": "27.0"},
@@ -21,6 +22,9 @@ DEVICES = {"devices": [
 
 class MobileFixture(unittest.TestCase):
     def setUp(self):
+        self.assertTrue(DEVLEASE_BIN.is_absolute(), "DEVLEASE_BIN must be an absolute path")
+        self.assertTrue(DEVLEASE_BIN.is_file() and os.access(DEVLEASE_BIN, os.X_OK),
+                        f"build the Go binary at {DEVLEASE_BIN} or set DEVLEASE_BIN")
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
@@ -36,7 +40,7 @@ class MobileFixture(unittest.TestCase):
         self.env = {
             "PATH": str(self.bin) + os.pathsep + os.defpath,
             "HOME": str(home),
-            "PYTHONPATH": str(ROOT / "src"),
+            "DEVLEASE_BIN": str(DEVLEASE_BIN),
             "DEVLEASE_DIR": str(self.dir / "state"),
             "DEVLEASE_FAKE_FILE": str(self.fake),
             "DEVLEASE_HOLDER": "mobile example test",
@@ -57,16 +61,9 @@ class MobileFixture(unittest.TestCase):
         }
         self.executable("devlease", '''
 import json, os, sys
-from devlease.cli import main
-from devlease import backends
-from unittest.mock import patch
 with open(os.environ["EXAMPLE_TRACE"], "a") as trace:
     trace.write(json.dumps({"args": sys.argv[1:], "lease": os.getenv("DEVLEASE_LEASE")}) + "\\n")
-if os.getenv("EMPTY_SERIAL"):
-    patch.object(backends.Fake, "serial", return_value="").start()
-if os.getenv("SHUTDOWN_FAIL"):
-    patch.object(backends.Fake, "shutdown", side_effect=RuntimeError("fixture shutdown failed")).start()
-raise SystemExit(main())
+os.execv(os.environ["DEVLEASE_BIN"], [os.environ["DEVLEASE_BIN"], *sys.argv[1:]])
 ''')
         self.executable(self.client_name, '''
 import json, os, subprocess, sys
@@ -76,7 +73,7 @@ if "--help" in sys.argv:
     flag = os.getenv("ANDROID_FLAG", "--device") if sys.argv[1] == "run-android" else os.getenv("IOS_FLAG", "--udid")
     print("Usage: " + sys.argv[1] + " [options]\\n  " + flag + " <string>  exact target")
     raise SystemExit(int(os.getenv("HELP_EXIT", "0")))
-state = subprocess.run([sys.executable, "-m", "devlease", "status", "--json"],
+state = subprocess.run([os.environ["DEVLEASE_BIN"], "status", "--json"],
                        capture_output=True, text=True, check=True)
 with open(os.environ["CLIENT_TRACE"], "a") as trace:
     trace.write(json.dumps({"args": sys.argv[1:],
@@ -92,9 +89,24 @@ raise SystemExit(int(os.getenv("CLIENT_EXIT", "0")))
         path.write_text(f"#!{sys.executable}\n" + source)
         path.chmod(0o755)
 
-    def run_command(self, command, **env):
-        return subprocess.run(command, cwd=self.project, env={**self.env, **env},
-                              capture_output=True, text=True, timeout=20)
+    @contextlib.contextmanager
+    def fake_options(self, options):
+        if options is None:
+            yield
+            return
+        original = self.fake.read_text()
+        data = json.loads(original)
+        data.update(options)
+        self.fake.write_text(json.dumps(data))
+        try:
+            yield
+        finally:
+            self.fake.write_text(original)
+
+    def run_command(self, command, *, fake=None, **env):
+        with self.fake_options(fake):
+            return subprocess.run(command, cwd=self.project, env={**self.env, **env},
+                                  capture_output=True, text=True, timeout=20)
 
     def records(self, name):
         path = Path(self.env[name])
@@ -111,10 +123,13 @@ raise SystemExit(int(os.getenv("CLIENT_EXIT", "0")))
             self.skipTest(f"{name} is required to execute this example")
         return path
 
-    def assert_run(self, command, kind, expected_code=0, expected_args=None, **env):
+    def assert_run(self, command, kind, expected_code=0, expected_args=None,
+                   shutdown_failure=False, **env):
         previous_calls = len(self.records("EXAMPLE_TRACE"))
         previous_client = len(self.records("CLIENT_TRACE"))
-        result = self.run_command(command, **env)
+        fake = ({"operations": {"shutdown": {"error": "fixture shutdown failed"}}}
+                if shutdown_failure else None)
+        result = self.run_command(command, fake=fake, **env)
         self.assertEqual(result.returncode, expected_code, result.stdout + result.stderr)
         calls = self.records("EXAMPLE_TRACE")[previous_calls:]
         self.assertEqual(len(calls), 1, calls)
@@ -134,15 +149,15 @@ raise SystemExit(int(os.getenv("CLIENT_EXIT", "0")))
         self.assertEqual(active[0]["native_id"], device)
         self.assertEqual(str(active[0]["lease"]["id"]), record["lease"])
         self.assert_released(record["lease"])
-        if env.get("SHUTDOWN_FAIL"):
+        if shutdown_failure:
             self.assertIn("CLEANUP_PENDING", result.stderr)
             with contextlib.closing(sqlite3.connect(Path(self.env["DEVLEASE_DIR"]) / "devlease.db")) as con:
                 pending = con.execute("SELECT cleanup_pending FROM leases WHERE id=?",
                                       (record["lease"],)).fetchone()
             self.assertEqual(pending, (1,))
-            retry = self.run_command([sys.executable, "-m", "devlease", "release", record["lease"]])
+            retry = self.run_command([str(DEVLEASE_BIN), "release", record["lease"]])
             self.assertEqual(retry.returncode, 0, retry.stderr)
-        status = self.run_command([sys.executable, "-m", "devlease", "status", "--json"])
+        status = self.run_command([str(DEVLEASE_BIN), "status", "--json"])
         self.assertEqual(status.returncode, 0, status.stderr)
         state = json.loads(status.stdout)
         self.assertTrue(all(d["lease"] is None for d in state["devices"]))

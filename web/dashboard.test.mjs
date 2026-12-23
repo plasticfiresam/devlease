@@ -1,37 +1,87 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, test } from 'bun:test'
 import { chromium } from 'playwright-core'
 
-// Serve the packaged page. Only the API is simulated; the test cannot touch the host registry.
+// Serve the packaged page against an isolated registry. Only timing-sensitive
+// interaction tests substitute HTTP responses.
 const cleanup = []
 afterEach(async () => {
   while (cleanup.length) await cleanup.pop()()
 })
 
-async function openDashboard(api) {
+async function openDashboard(api, devices = []) {
   const dir = await mkdtemp(join(tmpdir(), 'devlease-web-'))
   cleanup.push(() => rm(dir, { recursive: true, force: true }))
-  const server = Bun.spawn(['python3', '-c', `
-from devlease.server import make_server
-with make_server(0) as server:
-    print(server.server_port, flush=True)
-    server.serve_forever()
-`], { env: { ...process.env, PYTHONPATH: '../src', DEVLEASE_DIR: dir } })
+  const home = join(dir, 'home')
+  const fake = join(dir, 'devices.json')
+  await mkdir(home)
+  await writeFile(fake, JSON.stringify({ devices }))
+  const binary = process.env.DEVLEASE_BIN ?? fileURLToPath(new URL('../devlease', import.meta.url))
+  assert.ok(isAbsolute(binary), 'DEVLEASE_BIN must be an absolute path')
+  const env = { HOME: home, DEVLEASE_DIR: join(dir, 'state'), DEVLEASE_FAKE_FILE: fake }
+  const config = Bun.spawnSync([binary, 'config', 'port', '0'], { env })
+  assert.equal(config.exitCode, 0, config.stderr.toString())
+  if (devices.length) {
+    const lease = Bun.spawnSync([binary, 'acquire', '--kind', devices[0].kind, '--ttl', '5m'], { env })
+    assert.equal(lease.exitCode, 0, lease.stderr.toString())
+  }
+  const server = Bun.spawn([binary, 'serve', '--port', '0'], {
+    env,
+    stdout: 'pipe',
+    stderr: 'inherit',
+  })
   cleanup.push(async () => { server.kill(); await server.exited })
-  const { value } = await server.stdout.getReader().read()
-  const port = new TextDecoder().decode(value).trim()
+  const reader = server.stdout.getReader()
+  const decoder = new TextDecoder()
+  let banner = ''
+  let timer
+  const startup = (async () => {
+    while (!banner.includes('\n')) {
+      const { value, done } = await reader.read()
+      if (done) throw new Error(`devlease exited before announcing its URL: ${banner}`)
+      banner += decoder.decode(value, { stream: true })
+    }
+    const match = /^devlease: (http:\/\/127\.0\.0\.1:\d+)\r?\n/.exec(banner)
+    assert.ok(match, `unexpected devlease startup banner: ${banner}`)
+    return match[1]
+  })()
+  let url
+  try {
+    url = await Promise.race([startup, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('devlease startup timed out')), 4000)
+    })])
+  } finally {
+    clearTimeout(timer)
+  }
   const browser = await chromium.launch({ channel: 'chrome' })
   cleanup.push(() => browser.close())
   const page = await browser.newPage()
   page.setDefaultTimeout(4000)
-  await page.clock.install()
-  await page.route('**/api/**', api)
-  await page.goto(`http://127.0.0.1:${Number(port)}`)
+  if (api) {
+    await page.clock.install()
+    await page.route('**/api/**', api)
+  }
+  await page.goto(url)
   return page
 }
+
+test('the packaged dashboard releases a real lease and persists it across reload', async () => {
+  const page = await openDashboard(null, [
+    { kind: 'ios', native_id: 'TEST-PAD', name: 'Test iPad', profile: 'tablet', os: '27' },
+  ])
+  const deviceRow = page.getByRole('row').filter({ hasText: 'Test iPad' })
+  page.on('dialog', dialog => dialog.accept())
+  const response = page.waitForResponse('**/api/leases/1/release')
+  await deviceRow.getByRole('button', { name: /Release/ }).click()
+  assert.equal((await response).status(), 200)
+  await deviceRow.getByText('Free', { exact: true }).waitFor()
+  await page.reload()
+  await deviceRow.getByText('Free', { exact: true }).waitFor()
+})
 
 const now = 1800000000
 const device = { id: 8, name: 'Pixel 9', kind: 'android', os: '36', serial: 'emulator-5554', native_id: 'Pixel_9',

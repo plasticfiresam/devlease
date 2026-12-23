@@ -1,4 +1,5 @@
 """Run Community CLI examples without Node, downloads, SDKs or real devices."""
+import contextlib
 import sqlite3
 import unittest
 from pathlib import Path
@@ -23,7 +24,7 @@ class ReactNativeIntegration(MobileFixture):
 
     def assert_no_client_and_released(self):
         self.assertEqual(self.records("CLIENT_TRACE"), [])
-        with sqlite3.connect(Path(self.env["DEVLEASE_DIR"]) / "devlease.db") as con:
+        with contextlib.closing(sqlite3.connect(Path(self.env["DEVLEASE_DIR"]) / "devlease.db")) as con:
             rows = con.execute("SELECT id FROM leases").fetchall()
         self.assertTrue(rows)
         for row in rows:
@@ -67,7 +68,8 @@ class ReactNativeIntegration(MobileFixture):
         for tool in ("make", "mise"):
             for kind in ("ios", "android"):
                 with self.subTest(tool=tool, kind=kind):
-                    out = self.run_command(self.command(tool, kind), EMPTY_SERIAL="1")
+                    device = "UDID-FLUTTER" if kind == "ios" else "Flutter_Pixel_API_35"
+                    out = self.run_command(self.command(tool, kind), fake={"serials": {device: ""}})
                     self.assertNotEqual(out.returncode, 0)
                     self.assertIn("DEVLEASE_SERIAL", out.stderr)
                     self.assertEqual(self.records("HELP_TRACE"), [])

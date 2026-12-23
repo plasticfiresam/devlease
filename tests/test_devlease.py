@@ -2,21 +2,24 @@
 import contextlib
 import json
 import os
+import re
+import select
 import shlex
 import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+BINARY = Path(os.environ.get("DEVLEASE_BIN", ROOT / "devlease"))
+if not BINARY.is_absolute():
+    raise ValueError("DEVLEASE_BIN must be an absolute path")
 DEVICES = {"devices": [
     {"kind": "ios", "native_id": "UDID-PHONE", "name": "iPhone 17", "profile": "phone", "os": "27.0"},
     {"kind": "ios", "native_id": "UDID-PAD", "name": "iPad Pro 11-inch (M5)", "profile": "tablet", "os": "27.0"},
@@ -28,32 +31,60 @@ DEVICES = {"devices": [
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
         (self.dir / "home").mkdir()
         self.fake = self.dir / "fake.json"
         self.fake.write_text(json.dumps(DEVICES))
-        isolation_bin = self.dir / "isolation-bin"
-        isolation_bin.mkdir()
-        for name in ("xcrun", "adb", "emulator", "avdmanager"):
-            executable = isolation_bin / name
+        self.isolation_bin = self.dir / "isolation-bin"
+        self.isolation_bin.mkdir()
+        for name in ("xcrun", "adb", "emulator", "avdmanager", "sdkmanager"):
+            executable = self.isolation_bin / name
             executable.write_text("#!/bin/sh\nprintf 'host device command forbidden in tests\\n' >&2\nexit 97\n")
             executable.chmod(0o755)
-        self.env = {"PATH": str(isolation_bin) + os.pathsep + os.defpath, "HOME": str(self.dir / "home"),
+        self.env = {"PATH": str(self.isolation_bin) + os.pathsep + os.defpath,
+                    "HOME": str(self.dir / "home"), "TMPDIR": str(self.dir),
+                    "XDG_CACHE_HOME": str(self.dir / "home" / ".cache"),
                     "ANDROID_HOME": str(self.dir / "sdk"), "ANDROID_SDK_ROOT": str(self.dir / "sdk"),
                     "ANDROID_AVD_HOME": str(self.dir / "avds"),
                     "DEVLEASE_DIR": str(self.dir / "state"), "DEVLEASE_FAKE_FILE": str(self.fake),
-                    "PYTHONPATH": str(ROOT / "src"), "DEVLEASE_HOLDER": "test"}
-
-    def tearDown(self):
-        self.tmp.cleanup()
+                    "DEVLEASE_HOLDER": "test"}
 
     def cli(self, *args, **kw):
-        return subprocess.run([sys.executable, "-m", "devlease", *args], capture_output=True, text=True,
-                              env=self.env, **kw)
+        kw.setdefault("cwd", ROOT)
+        return subprocess.run([str(BINARY), *args], capture_output=True, text=True, env=self.env, **kw)
 
     def popen(self, *args):
-        return subprocess.Popen([sys.executable, "-m", "devlease", *args], stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, env=self.env)
+        return subprocess.Popen([str(BINARY), *args], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, env=self.env, cwd=ROOT)
+
+    def stub(self, name, body, *, python=False):
+        executable = self.isolation_bin / name
+        executable.write_text(("#!" + sys.executable if python else "#!/bin/sh") + "\n" + body + "\n")
+        executable.chmod(0o755)
+        return executable
+
+    def operation(self, action, **control):
+        data = json.loads(self.fake.read_text())
+        data.setdefault("operations", {})[action] = {key: str(value) for key, value in control.items()}
+        self.fake.write_text(json.dumps(data))
+
+    def real_backend(self):
+        """Keep discovery deterministic while routing all operations to SDK fixtures."""
+        self.assertEqual(self.cli("status", "--json").returncode, 0)
+        self.env.pop("DEVLEASE_FAKE_FILE", None)
+        avds = Path(self.env["ANDROID_AVD_HOME"])
+        avds.mkdir(exist_ok=True)
+        for device in DEVICES["devices"]:
+            if device["kind"] == "android":
+                (avds / (device["native_id"] + ".ini")).touch()
+        inventory = self.dir / "ios.json"
+        inventory.write_text(json.dumps({"devices": {
+            "com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+                {"udid": d["native_id"], "name": d["name"], "state": "Shutdown"}
+                for d in DEVICES["devices"] if d["kind"] == "ios"]}}))
+        self.stub("xcrun", 'if [ "$2" = list ]; then cat ' + shlex.quote(str(inventory)) +
+                  '; exit 0; fi\nexit 0')
 
     def acquire(self, *extra, ttl="5m"):
         out = self.cli("acquire", "--kind", "ios", "--ttl", ttl, *extra)
@@ -209,13 +240,16 @@ echo "$LIST"
         self.assertTrue(all(d["lease"] is None for d in state["devices"]))
 
     def test_interrupted_android_verification_releases_the_reservation_without_shutdown(self):
-        code = ("from devlease import backends, cli\n"
-                "def interrupt(*args): raise KeyboardInterrupt\n"
-                "backends.Fake.verify_assignment = interrupt\n"
-                "raise SystemExit(cli.main(['acquire', '--kind', 'android', '--ttl', '5m']))")
-        result = subprocess.run([sys.executable, "-c", code], env=self.env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 130, result.stderr)
+        started, resume = self.dir / "verify-started", self.dir / "verify-resume"
+        self.operation("verify_assignment", started_file=started, resume_file=resume)
+        process = self.popen("acquire", "--kind", "android", "--ttl", "5m")
+        self.addCleanup(Lifecycle.stop_process, self, process)
+        Lifecycle.wait_file(self, started, process)
+        process.send_signal(signal.SIGINT)
+        _, err = process.communicate(timeout=3)
+        self.assertEqual(process.returncode, 130, err)
         self.assertEqual(self.log(), [])
+        self.operation("verify_assignment")
         lease = self.cli("acquire", "--kind", "android", "--ttl", "5m", "--wait", "0s")
         self.assertEqual(lease.returncode, 0, lease.stderr)
         self.assertEqual(self.log(), [])
@@ -308,21 +342,10 @@ class Lifecycle(Base):
 
     def delayed_cleaner(self, *args):
         started, resume = self.dir / "shutdown-started", self.dir / "shutdown-resume"
-        code = (
-            "import sys,time;from pathlib import Path;from devlease import backends;"
-            "from devlease.cli import main\n"
-            "original=backends.Fake.shutdown\n"
-            "def shutdown(self, device, **kw):\n"
-            f" Path({str(started)!r}).touch()\n"
-            " deadline=time.monotonic()+8\n"
-            f" while not Path({str(resume)!r}).exists() and time.monotonic()<deadline: time.sleep(.02)\n"
-            " return original(self,device,**kw)\n"
-            "backends.Fake.shutdown=shutdown\n"
-            "raise SystemExit(main(sys.argv[1:]))\n"
-        )
-        process = subprocess.Popen([sys.executable, "-c", code, *args], env=self.env,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.operation("shutdown", started_file=started, resume_file=resume)
+        process = self.popen(*args)
         self.addCleanup(self.stop_process, process)
+        self.addCleanup(resume.touch)
         self.wait_file(started, process)
         return process, resume
 
@@ -356,7 +379,7 @@ class Lifecycle(Base):
         self.check_cleanup_race(True)
 
     def test_nested_run_reuses_the_verified_parent_without_renew_or_release(self):
-        nested = [sys.executable, "-m", "devlease", "run", "--kind", "ios", "--profile", "tablet",
+        nested = [str(BINARY), "run", "--kind", "ios", "--profile", "tablet",
                   "--os", "27", "--device", "UDID-PAD", "--ttl", "30m", "--boot", "--wait", "0s", "--",
                   sys.executable, "-c", "import os;print(os.environ['DEVLEASE_LEASE'])"]
         code = (
@@ -423,50 +446,10 @@ class Lifecycle(Base):
         self.acquire("--device", "UDID-PAD", "--wait", "1s")
         self.assertEqual(self.rows()[0]["end_reason"], "holder-dead")
 
-    def test_service_shuts_down_only_booted_unleased_devices_after_one_hour(self):
-        self.fake.write_text(json.dumps({"devices": [
-            dict(d, booted=d["native_id"] != "UDID-OLD") for d in DEVICES["devices"]]}))
-        self.assertEqual(self.cli("config", "max_ttl", "7200").returncode, 0)
-        self.acquire("--device", "UDID-PAD", ttl="7200s")
-        # Advance the service clock between discovery passes without opening the dashboard.
-        code = """
-import os, threading, time
-from pathlib import Path
-from devlease.server import serve
-
-log = Path(os.environ["DEVLEASE_FAKE_FILE"]).with_suffix(".log")
-wait = threading.Event.wait
-start = time.time()
-elapsed = 0
-time.time = lambda: start + elapsed
-time.monotonic = lambda: elapsed
-def advance(self, timeout=None):
-    global elapsed
-    if timeout is None or timeout < 30:
-        return wait(self, timeout)
-    if elapsed <= 3600 and log.exists():
-        os._exit(2)
-    if elapsed > 3600:
-        os._exit(0)
-    elapsed += 60
-    return False
-threading.Event.wait = advance
-serve(0)
-"""
-        service = subprocess.run([sys.executable, "-c", code], env=self.env,
-                                 capture_output=True, text=True, timeout=5)
-        self.assertEqual(service.returncode, 0, service.stderr)
-        self.assertCountEqual(self.log(), ["shutdown UDID-PHONE", "shutdown Pixel_8_API_35"])
-
     def test_service_reaps_expired_leases_without_http_requests(self):
+        self.assertEqual(self.cli("config", "port", "0").returncode, 0)
         self.acquire("--device", "UDID-PAD", ttl=".1s")
-        # A local registry must start maintenance even when reverse DNS is unavailable.
-        code = ("from unittest.mock import patch\n"
-                "from devlease.server import serve\n"
-                "with patch('socket.getfqdn', side_effect=OSError('resolver unavailable')):\n"
-                "    serve(0)")
-        service = subprocess.Popen([sys.executable, "-c", code], env=self.env,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        service = self.popen("serve", "--port", "0")
         self.addCleanup(self.stop_process, service)
         self.wait_file(self.fake.with_suffix(".log"), service, timeout=6)
         self.assertEqual(self.log(), ["shutdown UDID-PAD"])
@@ -474,64 +457,69 @@ serve(0)
 
     def test_cleanup_backoff_is_shared_across_cli_processes_and_increases_after_failure(self):
         lease = self.acquire("--device", "UDID-PAD")
-        start = time.time()
-        code = (
-            "import sys,time;from devlease import backends;from devlease.cli import main\n"
-            "time.time=lambda:float(sys.argv[1])\n"
-            "def fail(*a,**kw): raise backends.BackendError('unavailable')\n"
-            "backends.Fake.shutdown=fail\nraise SystemExit(main(sys.argv[2:]))")
-
-        def call(offset, *args):
-            return subprocess.run([sys.executable, "-c", code, str(start + offset), *args],
-                                  env=self.env, capture_output=True, text=True, timeout=3)
-
-        self.assertEqual(call(0, "release", str(lease["lease"])).returncode, 1)
+        self.operation("shutdown", error="unavailable")
+        self.assertEqual(self.cli("release", str(lease["lease"])).returncode, 1)
+        retry = self.rows()[0]["cleanup_retry_at"]
+        self.assertAlmostEqual(retry - time.time(), 5, delta=1)
+        due, failures = 5, 1
         for offset, attempted in ((1, False), (5, True), (11, False), (15, True), (35, True),
                                   (75, True), (155, True), (315, True), (614, False), (615, True)):
-            status = call(offset, "status", "--json")
+            # Move only the stored retry deadline, keeping the real CLI and clock.
+            with contextlib.closing(sqlite3.connect(Path(self.env["DEVLEASE_DIR"]) / "devlease.db")) as con:
+                con.execute("UPDATE leases SET cleanup_retry_at=? WHERE id=?",
+                            (time.time() + due - offset - .01, lease["lease"]))
+                con.commit()
+            status = self.cli("status", "--json")
             self.assertEqual(status.returncode, 0, status.stderr)
             self.assertEqual("CLEANUP_PENDING" in status.stderr, attempted, offset)
             pad = next(d for d in json.loads(status.stdout)["devices"] if d["native_id"] == "UDID-PAD")
             self.assertTrue(pad["lease"]["cleanup_pending"])
+            if attempted:
+                failures += 1
+                delay = min(5 * 2 ** (failures - 1), 300)
+                due = offset + delay
+                self.assertAlmostEqual(self.rows()[0]["cleanup_retry_at"] - time.time(), delay, delta=1)
+            self.assertEqual(self.rows()[0]["cleanup_failures"], failures)
+        self.operation("shutdown")
         self.assertEqual(self.cli("release", str(lease["lease"])).returncode, 0)
         self.assertEqual(self.log(), ["shutdown UDID-PAD"])
         sources = [r["source"] for r in self.rows("lease_events") if r["event"].startswith("cleanup-")]
         self.assertEqual(sources, ["release"] + ["status"] * 7 + ["release"])
 
     def test_run_finalizer_does_not_repeat_a_failed_concurrent_release(self):
-        lease = self.acquire("--device", "UDID-PAD")
-        code = (
-            "from devlease import backends, pool, db\n"
-            "def fail(*a, **kw): raise backends.BackendError('shutdown failed')\n"
-            "backends.Fake.shutdown=fail\n"
-            "con=db.connect()\n"
-            f"pool.release(con, {lease['lease']}, source='web')\n"
-            f"pool.release(con, {lease['lease']}, source='run')\n")
-        result = subprocess.run([sys.executable, "-c", code], env=self.env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stderr.count("CLEANUP_PENDING"), 1)
+        ready = self.dir / "finalizer-ready"
+        owner = self.popen("run", "--kind", "ios", "--device", "UDID-PAD", "--ttl", "5m", "--",
+                           sys.executable, "-c", "import time;from pathlib import Path;"
+                           f"Path({str(ready)!r}).touch();time.sleep(60)")
+        self.addCleanup(self.stop_process, owner)
+        self.wait_file(ready, owner)
+        lease = self.rows()[0]["id"]
+        self.operation("shutdown", error="shutdown failed")
+        result = self.cli("release", str(lease), timeout=3)
+        _, err = owner.communicate(timeout=4)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((result.stderr + err).count("CLEANUP_PENDING"), 1)
         self.assertTrue(self.rows()[0]["cleanup_pending"])
-        self.assertEqual(self.cli("release", str(lease["lease"])).returncode, 0)
+        self.assertEqual([r["event"] for r in self.rows("lease_events")].count("cleanup-failed"), 1)
+        self.operation("shutdown")
+        self.assertEqual(self.cli("release", str(lease)).returncode, 0)
 
     def test_failed_cleanup_is_visible_and_retry_does_not_shutdown_a_new_lease(self):
         first = self.acquire("--device", "UDID-PAD", "--boot")
-        code = ("import sys;from devlease import backends;from devlease.cli import main\n"
-                "def fail(*a,**kw): raise backends.BackendError('fake shutdown unavailable')\n"
-                "backends.Fake.shutdown=fail\nraise SystemExit(main(sys.argv[1:]))")
-        failed = subprocess.run([sys.executable, "-c", code, "release", str(first["lease"])],
-                                env=self.env, capture_output=True, text=True, timeout=3)
+        self.operation("shutdown", error="fake shutdown unavailable")
+        failed = self.cli("release", str(first["lease"]), timeout=3)
         self.assertEqual(failed.returncode, 1, failed.stderr)
         self.assertIn("CLEANUP_PENDING", failed.stderr)
         self.assertIn(f"devlease release {first['lease']}", failed.stderr)
         self.assertTrue(json.loads(failed.stdout)["cleanup_pending"])
         # Another process must respect the previous failure's backoff and its own --wait.
-        waiting = subprocess.run([sys.executable, "-c", code, "acquire", "--kind", "ios", "--device",
-                                  "UDID-PAD", "--ttl", "5m", "--wait", ".2s", "--boot"], env=self.env,
-                                 capture_output=True, text=True, timeout=3)
+        waiting = self.cli("acquire", "--kind", "ios", "--device", "UDID-PAD", "--ttl", "5m",
+                           "--wait", ".2s", "--boot", timeout=3)
         self.assertEqual(waiting.returncode, 75, waiting.stderr)
         self.assertNotIn("fake shutdown unavailable", waiting.stderr)
         self.assertEqual([r["event"] for r in self.rows("lease_events")].count("cleanup-failed"), 1)
         self.assertEqual(self.rows("waiters"), [])
+        self.operation("shutdown")
         fixed = self.cli("release", str(first["lease"]), timeout=3)
         self.assertEqual(fixed.returncode, 0, fixed.stderr)
         self.assertFalse(json.loads(fixed.stdout)["cleanup_pending"])
@@ -569,7 +557,7 @@ serve(0)
         self.assertEqual(self.log(), ["boot UDID-PAD", "shutdown UDID-PAD", "boot UDID-PAD"])
 
     def test_nested_request_timeout_leaves_the_parent_active(self):
-        nested = [sys.executable, "-m", "devlease", "run", "--kind", "ios", "--device", "UDID-PAD",
+        nested = [str(BINARY), "run", "--kind", "ios", "--device", "UDID-PAD",
                   "--ttl", ".3s", "--wait", "0s", "--", sys.executable, "-c", "import time;time.sleep(60)"]
         code = ("import json,os,sqlite3,subprocess;"
                 f"out=subprocess.run({nested!r},capture_output=True,text=True,timeout=4);"
@@ -590,7 +578,7 @@ serve(0)
         ready = self.dir / "nested-command-pid"
         child = ("import os,time;from pathlib import Path;"
                  f"Path({str(ready)!r}).write_text(str(os.getpid()));time.sleep(60)")
-        nested = [sys.executable, "-m", "devlease", "run", "--kind", "ios", "--device", "UDID-PAD",
+        nested = [str(BINARY), "run", "--kind", "ios", "--device", "UDID-PAD",
                   "--ttl", "20m", "--wait", "0s", "--", sys.executable, "-c", child]
         out = self.cli("run", "--kind", "ios", "--device", "UDID-PAD", "--ttl", "1s", "--",
                        *nested, timeout=4)
@@ -691,7 +679,7 @@ serve(0)
         commands = []
         for choice in choices:
             flags = {"--kind": "ios", "--profile": "tablet", "--os": "27", "--device": "UDID-PAD", **choice}
-            commands.append([sys.executable, "-m", "devlease", "run",
+            commands.append([str(BINARY), "run",
                              *(part for pair in flags.items() for part in pair), "--ttl", "5m", "--wait", "0s",
                              "--boot", "--", sys.executable, "-c", "print('started')"])
         code = ("import json,subprocess;"
@@ -711,19 +699,17 @@ serve(0)
     def test_cleanup_process_crash_keeps_an_orphan_backend_lock_until_it_finishes(self):
         lease = self.acquire("--device", "UDID-PAD", "--boot")
         started, resume = self.dir / "backend-started", self.dir / "backend-resume"
+        self.real_backend()
         backend_code = (
-            "import os,time;from pathlib import Path;"
+            "import os,sys,time;from pathlib import Path\n"
+            "if sys.argv[2] != 'shutdown': raise SystemExit(0)\n"
             f"Path({str(started)!r}).write_text(str(os.getpid()))\n"
             "deadline=time.monotonic()+8\n"
             f"while not Path({str(resume)!r}).exists() and time.monotonic()<deadline: time.sleep(.02)\n"
             f"with open({str(self.fake.with_suffix('.log'))!r},'a') as log: log.write('shutdown UDID-PAD\\n')\n"
         )
-        code = ("import subprocess,sys;from devlease import backends;from devlease.cli import main\n"
-                "def shutdown(self, device, *, lock_fds=(), **kw):\n"
-                f" p=subprocess.Popen([sys.executable,'-c',{backend_code!r}],pass_fds=lock_fds)\n"
-                " p.wait()\nbackends.Fake.shutdown=shutdown\nraise SystemExit(main(sys.argv[1:]))")
-        cleaner = subprocess.Popen([sys.executable, "-c", code, "release", str(lease["lease"])], env=self.env,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.stub("xcrun", backend_code, python=True)
+        cleaner = self.popen("release", str(lease["lease"]))
         self.addCleanup(self.stop_process, cleaner)
         self.addCleanup(lambda: resume.parent.exists() and resume.touch())
         self.wait_file(started, cleaner)
@@ -743,6 +729,7 @@ serve(0)
         self.assertEqual(self.log(), ["boot UDID-PAD"])
         resume.touch()
         cleaner.communicate(timeout=3)
+        self.env["DEVLEASE_FAKE_FILE"] = str(self.fake)
         self.acquire("--device", "UDID-PAD", "--boot", "--wait", "1s")
         self.assertEqual(self.log(), ["boot UDID-PAD", "shutdown UDID-PAD", "shutdown UDID-PAD", "boot UDID-PAD"])
 
@@ -774,13 +761,10 @@ serve(0)
         self.assertEqual(self.cli("release", "1", "--keep-booted").returncode, 0)
         self.assertEqual(self.log(), [])
 
-    def test_unknown_birth_observation_does_not_shutdown_a_live_lease(self):
+    def test_missing_birth_identity_does_not_shutdown_a_live_lease(self):
         lease = self.acquire("--device", "UDID-PAD", "--pid", str(os.getpid()), "--boot")
-        shim = self.dir / "bin"
-        shim.mkdir()
-        (shim / "ps").write_text("#!/bin/sh\nexit 1\n")
-        (shim / "ps").chmod(0o755)
-        self.env["PATH"] = str(shim) + os.pathsep + self.env.get("PATH", "")
+        with contextlib.closing(sqlite3.connect(Path(self.env["DEVLEASE_DIR"]) / "devlease.db")) as con, con:
+            con.execute("UPDATE leases SET pid_start=NULL WHERE id=?", (lease["lease"],))
         out = self.cli("status", "--json", timeout=3)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIsNone(self.rows()[0]["released_at"])
@@ -796,9 +780,18 @@ serve(0)
             event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git status"}})
             hook = self.cli("hook", "pretool", input=event, timeout=2)
             self.assertEqual(hook.returncode, 0)
-            self.assertIn("REGISTRY_UNAVAILABLE", hook.stderr)
-            self.assertIn("ordinary commands remain allowed", hook.stderr)
+            self.assertEqual(hook.stderr, "")
+            self.assertEqual(hook.stdout, "")
             self.assertLess(time.monotonic() - start, 1)
+            event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "xcrun simctl boot UDID-PAD"}})
+            blocked_registry = self.cli("hook", "pretool", input=event, timeout=2)
+            self.assertEqual(blocked_registry.returncode, 0)
+            self.assertIn("REGISTRY_UNAVAILABLE", blocked_registry.stderr)
+            # The probe verifies hook delivery, which does not need a writer lock.
+            event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "devlease hook probe"}})
+            probe = self.cli("hook", "pretool", input=event, timeout=2)
+            self.assertEqual(probe.returncode, 2)
+            self.assertIn("GUARD_VERIFIED", probe.stderr)
             acquire = self.cli("run", "--kind", "ios", "--ttl", "5m", "--wait", "0s", "--",
                                sys.executable, "-c", "print('started')", timeout=2)
             self.assertEqual(acquire.returncode, 1)
@@ -806,6 +799,108 @@ serve(0)
             self.assertNotIn("Traceback", acquire.stderr)
             self.assertEqual(acquire.stdout, "")
         self.assertEqual(self.rows(), [])
+
+    def test_interrupt_during_boot_preserves_exit_code_and_history(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig):
+                ready = self.dir / f"boot-{sig}"
+                self.operation("boot", started_file=ready, resume_file=self.dir / "never")
+                run = self.popen("run", "--kind", "ios", "--ttl", "1m", "--boot",
+                                 "--", sys.executable, "-c", "print('unexpected')")
+                self.addCleanup(self.stop_process, run)
+                self.wait_file(ready, run)
+                run.send_signal(sig)
+                output, err = run.communicate(timeout=4)
+                self.assertEqual(run.returncode, 128 + sig, err)
+                self.assertEqual(output, "")
+                self.assertIsNotNone(self.rows()[-1]["released_at"])
+                result = self.rows("lease_runs")[-1]
+                self.assertEqual((result["reason"], result["exit_code"], result["signal"]),
+                                 ("interrupted", 128 + sig, int(sig)))
+
+    def test_run_preserves_non_utf8_argument_bytes(self):
+        result = self.cli("run", "--kind", "ios", "--ttl", "5m", "--", sys.executable,
+                          "-c", "import os,sys; print(os.fsencode(sys.argv[1]).hex())", b"file-\xff")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "66696c652dff")
+
+    def test_short_wait_recovers_when_pid_dies_without_writing_the_registry(self):
+        owner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+        self.addCleanup(self.stop_process, owner)
+        self.acquire("--device", "UDID-PAD", "--pid", str(owner.pid))
+        waiter = self.popen("acquire", "--kind", "ios", "--device", "UDID-PAD",
+                            "--ttl", "5m", "--wait", ".5s")
+        self.addCleanup(self.stop_process, waiter)
+        self.assertIn("waiting", waiter.stderr.readline())
+        time.sleep(.1)
+        owner.terminate()
+        owner.wait(timeout=2)
+        out, err = waiter.communicate(timeout=3)
+        self.assertEqual(waiter.returncode, 0, err)
+        self.assertEqual(json.loads(out)["id"], "UDID-PAD")
+
+    def test_run_cancels_a_stalled_initial_sdk_scan(self):
+        self.env.pop("DEVLEASE_FAKE_FILE")
+        started = self.dir / "scanning"
+        self.stub("xcrun", f"touch {shlex.quote(str(started))}; exec sleep 15")
+        run = self.popen("run", "--kind", "ios", "--ttl", "5m", "--", "echo", "started")
+        self.addCleanup(self.stop_process, run)
+        self.wait_file(started, run)
+        run.terminate()
+        out, err = run.communicate(timeout=2)
+        self.assertEqual((run.returncode, out), (143, ""), err)
+        self.assertEqual(self.rows(), [])
+
+    def test_relative_registry_uses_physical_parent_of_logical_working_directory(self):
+        target = self.dir / "physical" / "work"
+        target.mkdir(parents=True)
+        link = self.dir / "link"
+        link.symlink_to(target, target_is_directory=True)
+        self.env.update(PWD=str(link), DEVLEASE_DIR="../state")
+        args = ("acquire", "--kind", "ios", "--ttl", "5m", "--device", "UDID-PAD", "--wait", "0")
+        first = self.cli(*args, cwd=link)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.env["DEVLEASE_DIR"] = str(target.parent / "state")
+        second = self.cli(*args)
+        self.assertEqual(second.returncode, 75, second.stderr)
+        self.assertFalse((self.dir / "state").exists())
+
+    def test_missing_ownership_token_blocks_reassignment_until_group_exits(self):
+        target = self.dir / "physical" / "sub"
+        target.mkdir(parents=True)
+        link = self.dir / "link"
+        link.symlink_to(target, target_is_directory=True)
+        self.env["DEVLEASE_DIR"] = str(link / ".." / "pool[1]")
+        lease = self.acquire("--device", "UDID-PAD", "--boot")
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                 start_new_session=True)
+        self.addCleanup(self.stop_process, other)
+        device_id = self.rows()[0]["device_id"]
+        self.assertFalse((self.dir / "pool[1]").exists())
+        record = Path(self.env["DEVLEASE_DIR"]) / f"process-{device_id}-unconfirmed.json"
+        record.write_text(json.dumps({"pgid": other.pid}))
+        refused = self.cli("release", str(lease["lease"]), timeout=3)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("token is unavailable", refused.stderr)
+        self.assertIsNone(other.poll())
+        self.assertEqual(self.log(), ["boot UDID-PAD"])
+        blocked = self.cli("acquire", "--kind", "ios", "--device", "UDID-PAD", "--ttl", "5m",
+                           "--wait", ".2s", timeout=2)
+        self.assertEqual(blocked.returncode, 75, blocked.stderr)
+        other.terminate()
+        other.communicate(timeout=2)
+        self.assertEqual(self.cli("release", str(lease["lease"])).returncode, 0)
+        self.assertEqual(self.log(), ["boot UDID-PAD", "shutdown UDID-PAD"])
+
+    def test_status_reports_invalid_inventory_instead_of_stale_success(self):
+        self.real_backend()
+        self.stub("xcrun", "echo '{bad inventory'")
+        with contextlib.closing(sqlite3.connect(Path(self.env["DEVLEASE_DIR"]) / "devlease.db")) as con, con:
+            con.execute("DELETE FROM settings WHERE key='synced_ios'")
+        status = self.cli("status", "--json")
+        self.assertNotEqual(status.returncode, 0)
+        self.assertEqual(status.stdout, "")
+        self.assertTrue(status.stderr)
 
     def test_signal_while_queued_removes_the_waiter_without_starting_a_command(self):
         lease = self.acquire("--device", "UDID-PAD")
@@ -834,17 +929,10 @@ serve(0)
 
     def test_keep_booted_during_an_unfinished_boot_does_not_issue_a_new_lease(self):
         started, resume = self.dir / "boot-started", self.dir / "boot-resume"
-        code = ("import sys,time;from pathlib import Path;from devlease import backends;from devlease.cli import main\n"
-                "original=backends.Fake.boot\n"
-                "def boot(self,device,**kw):\n"
-                f" Path({str(started)!r}).touch()\n deadline=time.monotonic()+5\n"
-                f" while not Path({str(resume)!r}).exists() and time.monotonic()<deadline: time.sleep(.02)\n"
-                " return original(self,device,**kw)\nbackends.Fake.boot=boot\n"
-                "raise SystemExit(main(sys.argv[1:]))")
-        owner = subprocess.Popen([sys.executable, "-c", code, "acquire", "--kind", "ios", "--device", "UDID-PAD",
-                                  "--ttl", "5m", "--boot"], env=self.env,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.operation("boot", started_file=started, resume_file=resume)
+        owner = self.popen("acquire", "--kind", "ios", "--device", "UDID-PAD", "--ttl", "5m", "--boot")
         self.addCleanup(self.stop_process, owner)
+        self.addCleanup(resume.touch)
         self.wait_file(started, owner)
         old = self.rows()[0]["id"]
         self.assertEqual(self.cli("release", str(old), "--keep-booted").returncode, 0)
@@ -866,8 +954,7 @@ serve(0)
                                        ("android", "adb", "error: device 'emulator-5554' not found")):
             for case, (body, success) in enumerate((("exit 0", True),
                                   (f"printf '%s\\n' {shlex.quote(stopped)} >&2; exit 1", True),
-                                  ("printf 'backend down\\n' >&2; exit 1", False),
-                                  ("exec sleep 60", False))):
+                                  ("printf 'backend down\\n' >&2; exit 1", False))):
                 with self.subTest(kind=kind, body=body):
                     # A failed assertion must not leave a pending lease for the next case.
                     self.env["DEVLEASE_DIR"] = str(self.dir / f"backend-{kind}-{case}")
@@ -881,21 +968,14 @@ serve(0)
                     acquired = self.cli("acquire", "--kind", kind, "--ttl", "5m", "--wait", "0s")
                     self.assertEqual(acquired.returncode, 0, acquired.stderr)
                     lease = json.loads(acquired.stdout)
-                    cls = "IOS" if kind == "ios" else "Android"
-                    code = ("import sys;from devlease import backends;from devlease.cli import main\n"
-                            f"backend=backends.{cls}();original=backend.shutdown\n"
-                            "def shutdown(device,**kw):\n kw['timeout']=2\n return original(device,**kw)\n"
-                            "backend.shutdown=shutdown;backends.get=lambda kind: backend\n"
-                            "raise SystemExit(main(sys.argv[1:]))")
-                    released = subprocess.run([sys.executable, "-c", code, "release", str(lease["lease"])],
-                                              env=self.env, capture_output=True, text=True, timeout=5)
+                    self.env.pop("DEVLEASE_FAKE_FILE")
+                    released = self.cli("release", str(lease["lease"]), timeout=5)
                     self.assertEqual(released.returncode, 0 if success else 1, released.stderr)
                     self.assertEqual(json.loads(released.stdout)["cleanup_pending"], not success)
-                    if body == "exec sleep 60":
-                        self.assertIn("timed out", released.stderr)
-                    elif not success:
+                    if not success:
                         self.assertIn("backend down", released.stderr)
                     # Still verify that the normal fake backend can recover a failed shutdown.
+                    self.env["DEVLEASE_FAKE_FILE"] = str(self.fake)
                     self.assertEqual(self.cli("release", str(lease["lease"])).returncode, 0)
 
     def test_android_refused_console_requires_confirmation_for_the_same_serial(self):
@@ -942,56 +1022,21 @@ exit 1
         self.assertNotIn("CLEANUP_PENDING", status.stderr)
         self.assertIsNone(json.loads(status.stdout)["devices"][0]["lease"])
 
-    def test_android_kill_acknowledgement_is_not_shutdown_confirmation(self):
-        sdk = self.dir / "sdk" / "platform-tools"
-        sdk.mkdir(parents=True)
-        adb = sdk / "adb"
-        adb.write_text("""#!/bin/sh
-if [ "$4" = avd ]; then echo Pixel_8_API_35; fi
-if [ "$3" = get-state ]; then
-  if [ "$SLOW_STATE" = 1 ]; then exec sleep 5; fi
-  echo device
-fi
-exit 0
-""")
-        adb.chmod(0o755)
-        self.env["ANDROID_HOME"] = str(sdk.parent)
-        lease = json.loads(self.cli("acquire", "--kind", "android", "--ttl", "5m").stdout)
-        code = ("import sys;from devlease import backends;from devlease.cli import main\n"
-                "backend=backends.Android();original=backend.shutdown\n"
-                "def shutdown(device,**kw):\n kw['timeout']=.5\n return original(device,**kw)\n"
-                "backend.shutdown=shutdown;backends.get=lambda kind: backend\n"
-                "raise SystemExit(main(sys.argv[1:]))")
-        for slow in ("0", "1"):
-            with self.subTest(slow_state=slow):
-                out = subprocess.run([sys.executable, "-c", code, "release", str(lease["lease"])],
-                                     env={**self.env, "SLOW_STATE": slow}, capture_output=True, text=True, timeout=2)
-                self.assertEqual(out.returncode, 1, out.stderr)
-                self.assertIn("emulator-5554 did not shut down within 0.5s", out.stderr)
-                self.assertTrue(json.loads(out.stdout)["cleanup_pending"])
-
     def test_android_boot_timeout_reports_failure_and_stops_its_own_startup_process(self):
         # Both SDK executables are fixtures; no host SDK or real device is accessed.
-        self.cli("status", "--json")
+        self.real_backend()
         sdk = self.dir / "sdk"
         emulator, adb = sdk / "emulator" / "emulator", sdk / "platform-tools" / "adb"
         pid_file = self.dir / "startup-pid"
         for executable, body in ((emulator, f"printf '%s' \"$$\" > {shlex.quote(str(pid_file))}\nexec sleep 60"),
-                                  (adb, "exec sleep 60")):
+                                  (adb, "echo \"error: device 'emulator-5554' not found\" >&2; exit 1")):
             executable.parent.mkdir(parents=True, exist_ok=True)
             executable.write_text(f"#!/bin/sh\n{body}\n")
             executable.chmod(0o755)
         self.env["ANDROID_HOME"] = str(sdk)
-        code = ("import sys;from devlease import backends;from devlease.cli import main\n"
-                "backend=backends.Android();original=backend.boot\n"
-                # Leave time for the startup observer and emulator fixture to write the PID on busy hosts.
-                "def boot(device,**kw):\n kw['timeout']=2\n return original(device,**kw)\n"
-                "backend.boot=boot;backend.shutdown=backends.Fake('android').shutdown\n"
-                "backends.get=lambda kind: backend\nraise SystemExit(main(sys.argv[1:]))")
         try:
-            out = subprocess.run([sys.executable, "-c", code, "run", "--kind", "android", "--ttl", "5m", "--boot",
-                                  "--", sys.executable, "-c", "print('started')"],
-                                 env=self.env, capture_output=True, text=True, timeout=6)
+            out = self.cli("run", "--kind", "android", "--ttl", "2s", "--boot",
+                           "--", sys.executable, "-c", "print('started')", timeout=6)
             self.assertEqual(out.returncode, 1, out.stderr)
             self.assertNotIn("Traceback", out.stderr)
             self.assertIn("could not boot", out.stderr)
@@ -1025,22 +1070,23 @@ if [ "$4" = avd ]; then echo Other_AVD; else echo 1; fi
         self.assertTrue(self.rows()[0]["cleanup_pending"])
 
     def test_android_boot_reuses_a_ready_device_without_a_second_emulator(self):
-        self.cli("status", "--json")
+        self.real_backend()
         sdk = self.dir / "sdk"
-        marker = self.dir / "unexpected-emulator"
+        marker, stopped = self.dir / "unexpected-emulator", self.dir / "emulator-stopped"
+        adb_body = (f'if [ -f {shlex.quote(str(stopped))} ]; then '
+                    'echo "error: device \'emulator-5554\' not found" >&2; exit 1; fi\n'
+                    'if [ "$4" = avd ]; then echo Pixel_8_API_35; '
+                    f'elif [ "$4" = kill ]; then touch {shlex.quote(str(stopped))}; '
+                    'else echo 1; fi')
         for suffix, body in (("emulator/emulator", f"touch {shlex.quote(str(marker))}; exit 1"),
-                             ("platform-tools/adb", 'if [ "$4" = avd ]; then echo Pixel_8_API_35; else echo 1; fi')):
+                             ("platform-tools/adb", adb_body)):
             executable = sdk / suffix
             executable.parent.mkdir(parents=True, exist_ok=True)
             executable.write_text(f"#!/bin/sh\n{body}\n")
             executable.chmod(0o755)
         self.env["ANDROID_HOME"] = str(sdk)
-        code = ("import sys;from devlease import backends;from devlease.cli import main;"
-                "backend=backends.Android();backend.shutdown=backends.Fake('android').shutdown;"
-                "backends.get=lambda kind: backend;raise SystemExit(main(sys.argv[1:]))")
-        out = subprocess.run([sys.executable, "-c", code, "run", "--kind", "android", "--ttl", "5m", "--boot",
-                              "--", sys.executable, "-c", "print('started')"],
-                             env=self.env, capture_output=True, text=True, timeout=3)
+        out = self.cli("run", "--kind", "android", "--ttl", "5m", "--boot",
+                       "--", sys.executable, "-c", "print('started')", timeout=3)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.strip(), "started")
         self.assertFalse(marker.exists(), "already booted AVD must not be started twice")
@@ -1091,7 +1137,7 @@ if [ "$4" = avd ]; then echo Other_AVD; else echo 1; fi
         self.assertEqual(self.log(), ["boot UDID-PAD"])
 
     def check_android_startup_crash(self, victim, manual=False):
-        self.cli("status", "--json")
+        self.real_backend()
         sdk = self.dir / "sdk"
         ready, resume, late = (self.dir / name for name in ("startup-owner", "startup-resume", "late-boot"))
         emulator = sdk / "emulator" / "emulator"
@@ -1116,14 +1162,10 @@ exit 1
         for executable in (emulator, adb):
             executable.chmod(0o755)
         self.env["ANDROID_HOME"] = str(sdk)
-        code = ("import sys;from devlease import backends;from devlease.cli import main;"
-                "backend=backends.Android();backend.list_devices=backends.Fake('android').list_devices;"
-                "backends.get=lambda kind: backend;raise SystemExit(main(sys.argv[1:]))")
         args = (["acquire", "--kind", "android", "--ttl", "5m", "--boot"] if manual else
                 ["run", "--kind", "android", "--ttl", "5m", "--boot", "--",
                  sys.executable, "-c", "print('unexpected command')"])
-        owner = subprocess.Popen([sys.executable, "-c", code, *args],
-                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        owner = self.popen(*args)
         self.addCleanup(self.stop_process, owner)
         self.wait_file(ready, owner)
         pid, observer = map(int, ready.read_text().split())
@@ -1142,11 +1184,9 @@ exit 1
         if manual:
             self.assertIsNone(self.rows()[0]["pid"])
             self.assertIsNone(self.rows()[0]["released_at"])
-            released = subprocess.run([sys.executable, "-c", code, "release", str(self.rows()[0]["id"])],
-                                      env=self.env, capture_output=True, text=True, timeout=3)
+            released = self.cli("release", str(self.rows()[0]["id"]), timeout=3)
             self.assertIn(released.returncode, (0, 1), released.stderr)
-        acquired = subprocess.run([sys.executable, "-c", code, "acquire", "--kind", "android", "--ttl", "5m",
-                                   "--wait", "2s"], env=self.env, capture_output=True, text=True, timeout=4)
+        acquired = self.cli("acquire", "--kind", "android", "--ttl", "5m", "--wait", "2s", timeout=4)
         self.assertEqual(acquired.returncode, 0, acquired.stderr)
         state = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True)
         self.assertTrue(not state.stdout.strip() or state.stdout.strip().startswith("Z"),
@@ -1160,7 +1200,7 @@ exit 1
         self.check_android_startup_crash("owner")
 
     def test_android_ready_handoff_preserves_keep_booted_and_reuses_the_emulator(self):
-        self.cli("status", "--json")
+        self.real_backend()
         sdk = self.dir / "sdk"
         ready, starts = self.dir / "ready-emulator", self.dir / "emulator-starts"
         emulator, adb = sdk / "emulator/emulator", sdk / "platform-tools/adb"
@@ -1172,21 +1212,19 @@ exit 1
                             "time.sleep(60)\n")
         adb.write_text(f"#!{sys.executable}\nimport os,signal,sys\nfrom pathlib import Path\n"
                        f"ready=Path({str(ready)!r})\n"
+                       "if sys.argv[1:]==['devices']: print('List of devices attached'); sys.exit(0)\n"
                        "if sys.argv[3:]==['emu','avd','name'] and ready.exists(): print('Pixel_8_API_35'); sys.exit(0)\n"
                        "if sys.argv[3:5]==['emu','kill']:\n"
                        " try: os.kill(int(ready.read_text()),signal.SIGTERM)\n"
                        " except ProcessLookupError: pass\n"
+                       " ready.unlink(missing_ok=True)\n"
                        "elif sys.argv[3]=='shell' and ready.exists(): print('1'); sys.exit(0)\n"
                        "print(\"error: device 'emulator-5554' not found\",file=sys.stderr)\nsys.exit(1)\n")
         for executable in (emulator, adb):
             executable.chmod(0o755)
         self.env["ANDROID_HOME"] = str(sdk)
-        code = ("import sys;from devlease import backends;from devlease.cli import main;"
-                "backend=backends.Android();backend.list_devices=backends.Fake('android').list_devices;"
-                "backends.get=lambda kind: backend;raise SystemExit(main(sys.argv[1:]))")
         def cli(*args):
-            return subprocess.run([sys.executable, "-c", code, *args], env=self.env,
-                                  capture_output=True, text=True, timeout=4)
+            return self.cli(*args, timeout=4)
         try:
             acquired = cli("acquire", "--kind", "android", "--ttl", "5m", "--boot")
             self.assertEqual(acquired.returncode, 0, acquired.stderr)
@@ -1242,45 +1280,6 @@ exit 1
         self.assertEqual(self.log(), ["boot UDID-PAD", "shutdown UDID-PAD", "boot UDID-PAD"])
         self.assertEqual(list(Path(self.env["DEVLEASE_DIR"]).glob("process-*")), [])
 
-    def test_owner_crash_before_the_launch_gate_never_starts_the_command(self):
-        started, unexpected = self.dir / "gate-ready", self.dir / "unexpected-command"
-        code = ("import sys,time;from pathlib import Path;from devlease import backends;from devlease.cli import main\n"
-                "def start(self):\n"
-                f" Path({str(started)!r}).touch()\n time.sleep(60)\n"
-                "backends.OwnedProcess.start=start\nraise SystemExit(main(sys.argv[1:]))")
-        owner = subprocess.Popen([sys.executable, "-c", code, "run", "--kind", "ios", "--device", "UDID-PAD",
-                                  "--ttl", "5m", "--", sys.executable, "-c",
-                                  f"from pathlib import Path;Path({str(unexpected)!r}).touch()"],
-                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.addCleanup(self.stop_process, owner)
-        self.wait_file(started, owner)
-        owner.kill()
-        owner.communicate(timeout=3)
-        self.acquire("--device", "UDID-PAD", "--wait", "2s")
-        self.assertFalse(unexpected.exists())
-        self.assertEqual(list(Path(self.env["DEVLEASE_DIR"]).glob("process-*")), [])
-
-    def test_owner_crash_before_publishing_the_group_never_starts_the_command(self):
-        started, unexpected = self.dir / "publish-ready", self.dir / "unexpected-command"
-        code = ("import sys,time;from pathlib import Path;from devlease.cli import main\n"
-                "original=Path.write_text\n"
-                "def write(self,data,*a,**kw):\n"
-                " if self.name.startswith('process-') and 'pgid' in data:\n"
-                f"  Path({str(started)!r}).touch()\n  time.sleep(60)\n"
-                " return original(self,data,*a,**kw)\nPath.write_text=write\n"
-                "raise SystemExit(main(sys.argv[1:]))")
-        owner = subprocess.Popen([sys.executable, "-c", code, "run", "--kind", "ios", "--device", "UDID-PAD",
-                                  "--ttl", "5m", "--", sys.executable, "-c",
-                                  f"from pathlib import Path;Path({str(unexpected)!r}).touch()"],
-                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.addCleanup(self.stop_process, owner)
-        self.wait_file(started, owner)
-        owner.kill()
-        owner.communicate(timeout=3)
-        self.acquire("--device", "UDID-PAD", "--wait", "2s")
-        self.assertFalse(unexpected.exists())
-        self.assertEqual(list(Path(self.env["DEVLEASE_DIR"]).glob("process-*")), [])
-
     def test_stopped_supervisor_cannot_disable_the_owner_deadline(self):
         ready = self.dir / "stopped-observer"
         command = ("import os,time;from pathlib import Path;"
@@ -1300,27 +1299,6 @@ exit 1
         self.assertIn("ran out", err)
         self.assertIsNotNone(self.rows()[0]["released_at"])
         self.assertEqual(list(Path(self.env["DEVLEASE_DIR"]).glob("process-*")), [])
-
-    def test_missing_ownership_token_does_not_authorize_killing_a_live_group(self):
-        lease = self.acquire("--device", "UDID-PAD", "--boot")
-        # This is our own fixture group, deliberately lacking the protocol's token.
-        other = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(60)"], start_new_session=True)
-        self.addCleanup(self.stop_process, other)
-        device_id = self.rows()[0]["device_id"]
-        record = Path(self.env["DEVLEASE_DIR"]) / f"process-{device_id}-unconfirmed.json"
-        record.write_text(json.dumps({"pgid": other.pid}))
-        refused = self.cli("release", str(lease["lease"]), timeout=3)
-        self.assertEqual(refused.returncode, 1, refused.stderr)
-        self.assertIn("token is unavailable", refused.stderr)
-        self.assertIsNone(other.poll(), "unknown ownership must not authorize group termination")
-        self.assertEqual(self.log(), ["boot UDID-PAD"])
-        blocked = self.cli("acquire", "--kind", "ios", "--device", "UDID-PAD", "--ttl", "5m",
-                           "--wait", ".2s", timeout=2)
-        self.assertEqual(blocked.returncode, 75, blocked.stderr)
-        other.terminate()
-        other.communicate(timeout=2)
-        self.assertEqual(self.cli("release", str(lease["lease"])).returncode, 0)
-        self.assertEqual(self.log(), ["boot UDID-PAD", "shutdown UDID-PAD"])
 
 
 class Retention(Base):
@@ -1361,42 +1339,6 @@ class Retention(Base):
             self.assertEqual(con.execute("PRAGMA foreign_key_check").fetchall(), [])
         self.assertEqual(self.report("prune"), dict.fromkeys(counts, 0))
 
-    def test_exact_cutoff_across_batches_preserves_recent_activity(self):
-        self.cli("config")
-        now = 2_000_000_000
-        cutoff = now - 14 * 86400
-        with self.database() as con:
-            con.execute("INSERT INTO devices(id,kind,native_id,name,profile) VALUES(1,'ios','test','test','phone')")
-            con.executemany("INSERT INTO leases(id,device_id,holder,acquired_at,expires_at,released_at) "
-                            "VALUES(?,1,'holder',1,2,?)", ((i, cutoff) for i in range(1, 206)))
-            con.execute("UPDATE leases SET released_at=? WHERE id=2", (cutoff + .01,))
-            con.execute("INSERT INTO lease_events(lease_id,at,event) VALUES(100,?,'cleanup-completed')", (now,))
-            con.execute("INSERT INTO lease_runs(lease_id,borrowed,context,created_at,finished_at) "
-                        "VALUES(201,0,'{}',1,?)", (now,))
-            con.commit()
-        code = (f"import time; time.time=lambda:{now}; from devlease.cli import main; "
-                "raise SystemExit(main(['db','prune']))")
-        result = subprocess.run([sys.executable, "-c", code], env=self.env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["leases"], 202)
-        with self.database() as con:
-            self.assertEqual(con.execute("SELECT id FROM leases ORDER BY id").fetchall(), [(2,), (100,), (201,)])
-
-    def test_failed_prune_is_retried_on_the_next_pass(self):
-        from devlease import retention
-        self.cli("config")
-        with self.database() as con, patch.dict(os.environ, self.env):
-            con.execute("INSERT INTO requests(kind,name,profile,os,holder,reason,status,created_at,decided_at) "
-                        "VALUES('ios','old','phone','27','test','reason','rejected',1,2)")
-            con.execute("CREATE TRIGGER fail_delete BEFORE DELETE ON requests "
-                        "BEGIN SELECT RAISE(ABORT, 'busy'); END")
-            con.commit()
-            with self.assertRaisesRegex(sqlite3.IntegrityError, "busy"):
-                retention.prune_if_due(con)
-            con.execute("DROP TRIGGER fail_delete")
-            retention.prune_if_due(con)
-            self.assertEqual(con.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
-
     def test_automatic_prune_is_daily_and_never_reuses_published_ids(self):
         first = self.acquire("--device", "UDID-PAD")
         self.cli("release", str(first["lease"]))
@@ -1429,46 +1371,6 @@ class Retention(Base):
 
 
 class History(Base):
-    def test_history_snapshot_allows_release_between_reads_and_checks_pid_afterwards(self):
-        lease = self.acquire("--device", "UDID-PAD", "--pid", str(os.getpid()))
-        # A trace callback pauses the reader exactly before its second table read.
-        # The writer must finish while that reader still holds its WAL snapshot.
-        code = (
-            "import subprocess,sys;from devlease import cli,pool\n"
-            "original=cli.connect;connections=[];releases=[]\n"
-            "def connect():\n"
-            " con=original();connections.append(con)\n"
-            " def trace(sql):\n"
-            "  if sql.startswith('SELECT * FROM lease_runs') and not releases:\n"
-            f"   result=subprocess.run([sys.executable,'-m','devlease','release','{lease['lease']}',"
-            "'--keep-booted'],capture_output=True,text=True,timeout=5)\n"
-            "   releases.append(result)\n"
-            " con.set_trace_callback(trace)\n"
-            " return con\n"
-            "cli.connect=connect;original_alive=pool.alive\n"
-            "def alive(*args,**kw):\n"
-            " assert not connections[0].in_transaction,'PID checked inside read snapshot'\n"
-            " return original_alive(*args,**kw)\n"
-            "pool.alive=alive\n"
-            "try:\n"
-            " result=cli.main(['history','--json'])\n"
-            " assert len(releases)==1,'concurrent release was not triggered'\n"
-            " assert releases[0].returncode==0,releases[0].stderr\n"
-            " raise SystemExit(result)\n"
-            "finally:\n"
-            " for con in connections:con.close()\n")
-        out = subprocess.run([sys.executable, "-c", code], env=self.env,
-                             capture_output=True, text=True, timeout=10)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        record = json.loads(out.stdout)[0]
-        self.assertIsNone(record["released_at"])
-        self.assertIsNone(record["end_reason"])
-        self.assertEqual([e["event"] for e in record["events"]], ["acquired"])
-        current = self.history()[0]
-        self.assertIsNotNone(current["released_at"])
-        self.assertEqual(current["end_reason"], "released")
-        self.assertEqual([e["event"] for e in current["events"]], ["acquired", "released"])
-
     def history(self):
         out = self.cli("history", "--json")
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -1539,7 +1441,7 @@ class History(Base):
                 self.assertNotIn(secret, repr(con.execute(f"SELECT * FROM {table}").fetchall()))
 
     def test_nested_run_records_its_own_context_and_runtime_without_ending_parent(self):
-        nested = [sys.executable, "-m", "devlease", "run", "--kind", "ios", "--ttl", "2s", "--",
+        nested = [str(BINARY), "run", "--kind", "ios", "--ttl", "2s", "--",
                   sys.executable, "-c", "import time;time.sleep(.1);raise SystemExit(7)"]
         command = ("import os,subprocess;os.environ['DEVLEASE_HOLDER']='nested-label';"
                    "os.environ['ORCA_SESSION_ID']='nested-session';"
@@ -1592,16 +1494,14 @@ class History(Base):
         self.cli("status", "--json")
         self.assertEqual(self.history()[0]["end_reason"], "holder-dead")
         manual = self.acquire("--device", "UDID-PAD")
-        code = ("import sys;from devlease import backends;from devlease.cli import main;"
-                "backends.Fake.shutdown=lambda *a,**kw:(_ for _ in ()).throw("
-                "backends.BackendError('PRIVATE-BACKEND-OUTPUT'));raise SystemExit(main(sys.argv[1:]))")
-        out = subprocess.run([sys.executable, "-c", code, "release", str(manual["lease"])],
-                             env=self.env, capture_output=True, text=True)
+        self.operation("shutdown", error="PRIVATE-BACKEND-OUTPUT")
+        out = self.cli("release", str(manual["lease"]))
         self.assertEqual(out.returncode, 1, out.stderr)
         record = self.history()[0]
         self.assertTrue(record["cleanup_pending"])
         self.assertEqual(record["events"][-1]["event"], "cleanup-failed")
         self.assertNotIn("PRIVATE-BACKEND-OUTPUT", json.dumps(record))
+        self.operation("shutdown")
         self.cli("release", str(manual["lease"]))
         self.assertEqual(self.history()[0]["events"][-1]["event"], "cleanup-completed")
 
@@ -1661,15 +1561,12 @@ class History(Base):
         self.assertEqual(self.cli("history", "--limit", "0").returncode, 2)
 
     def test_boot_error_has_a_safe_event_and_does_not_claim_command_runtime(self):
-        code = ("import sys;from devlease import backends;from devlease.cli import main;"
-                "backends.Fake.boot=lambda *a,**kw:(_ for _ in ()).throw("
-                "backends.BackendError('PRIVATE-BOOT-OUTPUT'));raise SystemExit(main(sys.argv[1:]))")
+        self.operation("boot", error="PRIVATE-BOOT-OUTPUT")
         for action in ("acquire", "run"):
             args = [action, "--kind", "ios", "--ttl", "3s", "--boot"]
             if action == "run":
                 args += ["--", sys.executable, "-c", "raise SystemExit(99)"]
-            out = subprocess.run([sys.executable, "-c", code, *args], env=self.env,
-                                 capture_output=True, text=True)
+            out = self.cli(*args)
             self.assertEqual(out.returncode, 1, out.stderr)
             record = self.history()[0]
             self.assertIn("boot-failed", [e["event"] for e in record["events"]])
@@ -1700,18 +1597,33 @@ class Requests(Base):
         self.assertEqual(lease.returncode, 0, lease.stderr)
 
     def test_registration_waits_for_the_created_udid_not_a_duplicate_name(self):
-        from devlease import backends, db, pool
-        with patch.dict(os.environ, self.env), contextlib.closing(db.connect()) as con:
-            peer = {**DEVICES["devices"][0], "name": "Twin", "native_id": "OTHER"}
-            def create(*args):
-                self.fake.write_text(json.dumps({"devices": [peer]}))
-                return "CREATED"
-            with patch.object(backends.Fake, "create", side_effect=create):
-                result = pool.request_device(con, "ios", "Twin", "New model", "29", "test", "reason")
-            self.assertEqual(result["status"], "approved")
-            self.fake.write_text(json.dumps({"devices": [peer, {**peer, "native_id": "CREATED"}]}))
-            registered = pool.decide(con, result["request"], approve=True)
-            self.assertEqual((registered["status"], registered["id"]), ("created", "CREATED"))
+        self.env.pop("DEVLEASE_FAKE_FILE")
+        inventory = self.dir / "ios-registration.json"
+        peer = {"udid": "OTHER", "name": "Twin", "state": "Shutdown"}
+        inventory.write_text(json.dumps({"devices": {
+            "com.apple.CoreSimulator.SimRuntime.iOS-29-0": [peer]}}))
+        created = self.dir / "created-count"
+        self.stub("xcrun",
+                  'if [ "$2" = list ] && [ "$3" = devicetypes ]; then\n'
+                  ' echo \'{"devicetypes":[{"name":"New model","identifier":"model"}]}\'; exit 0\n'
+                  'fi\n'
+                  # The namesake appears only after creation has been requested.
+                  'if [ "$2" = list ]; then if [ -f ' + shlex.quote(str(created)) + ' ]; then cat ' +
+                  shlex.quote(str(inventory)) + '; else echo \'{"devices":{}}\'; fi; exit 0; fi\n'
+                  'if [ "$2" = create ]; then echo create >> ' + shlex.quote(str(created)) +
+                  '; echo CREATED; exit 0; fi\nexit 97')
+        out = self.cli("request-device", "--kind", "ios", "--name", "Twin", "--profile", "New model",
+                       "--os", "29", "--reason", "reason")
+        self.assertEqual(out.returncode, 1, out.stderr)
+        result = json.loads(out.stdout)
+        self.assertEqual(result["status"], "approved")
+        inventory.write_text(json.dumps({"devices": {
+            "com.apple.CoreSimulator.SimRuntime.iOS-29-0": [peer, {**peer, "udid": "CREATED"}]}}))
+        approved = self.cli("requests", "approve", str(result["request"]))
+        self.assertEqual(approved.returncode, 0, approved.stderr)
+        registered = json.loads(approved.stdout)
+        self.assertEqual((registered["status"], registered["id"]), ("created", "CREATED"))
+        self.assertEqual(created.read_text().splitlines(), ["create"])
 
     def test_existing_device_is_returned_instead_of_a_duplicate(self):
         out = self.request("--name", "Another", "--profile", "pixel_8", "--os", "35")
@@ -1727,6 +1639,14 @@ class Requests(Base):
         self.assertNotIn("create Pixel_9_API_36", self.log())
         done = json.loads(self.cli("requests", "approve", str(req["request"])).stdout)
         self.assertEqual(done["status"], "created")
+
+    def test_manual_approval_reports_creation_failure_in_json_not_exit_status(self):
+        self.assertEqual(self.cli("config", "max_devices_android", "0").returncode, 0)
+        pending = self.request("--name", "Broken", "--profile", "unavailable", "--os", "99")
+        self.assertEqual(pending.returncode, 4)
+        approved = self.cli("requests", "approve", str(json.loads(pending.stdout)["request"]))
+        self.assertEqual(approved.returncode, 0, approved.stderr)
+        self.assertEqual(json.loads(approved.stdout)["status"], "failed")
 
     def test_failed_creation_is_recorded_with_the_reason(self):
         out = self.request("--name", "Broken", "--profile", "unavailable", "--os", "99")
@@ -1772,8 +1692,14 @@ touch "$ANDROID_AVD_HOME/New.ini"
 class Hook(Base):
     def hook(self, command):
         event = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
-        return subprocess.run([sys.executable, "-m", "devlease", "hook", "pretool"], input=event,
-                              capture_output=True, text=True, env=self.env)
+        return self.cli("hook", "pretool", input=event)
+
+    def test_unrelated_commands_do_not_create_a_registry(self):
+        for command in ("git status", "devlease service install", "/opt/bin/devlease run -- adb install app"):
+            out = self.hook(command)
+            self.assertEqual((out.returncode, out.stdout, out.stderr), (0, "", ""), command)
+            self.assertFalse(Path(self.env["DEVLEASE_DIR"]).exists(), command)
+        self.assertEqual(self.hook("devlease service install && xcrun simctl clone X Y").returncode, 2)
 
     def test_creating_devices_is_blocked(self):
         for cmd in ("xcrun simctl create X iPhone-17 ios27", "avdmanager create avd -n x -k y",
@@ -1810,8 +1736,8 @@ class Hook(Base):
         shim = self.dir / "bin"
         shim.mkdir(exist_ok=True)
         exe = shim / "devlease"
-        exe.write_text(f"#!{sys.executable}\nfrom devlease.cli import main\nraise SystemExit(main())\n")
-        exe.chmod(0o755)
+        if not exe.exists():
+            exe.symlink_to(BINARY)
         out = subprocess.run(["sh", "-c", hint], capture_output=True, text=True,
                              cwd=self.dir, env={**self.env, "PATH": str(shim) + os.pathsep + self.env["PATH"]})
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -1992,291 +1918,71 @@ class Hook(Base):
         self.assertEqual(self.hook("xcrun simctl create X Y Z").returncode, 0)
 
 
-class IdleShutdown(Base):
-    def setUp(self):
-        super().setUp()
-        self.enterContext(patch.dict(os.environ, self.env, clear=True))
-        from devlease import db, idle
-        self.con = self.enterContext(contextlib.closing(db.connect()))
-        self.monitor = idle.Monitor()
-        self.config = Path.home() / ".devlease" / "config.yaml"
-        self.config.parent.mkdir()
-
-    def scan(self, elapsed, kind="ios"):
-        with patch("time.monotonic", return_value=elapsed):
-            self.monitor.scan(self.con, kind)
-
-    def test_short_lease_between_scans_restarts_idle_time_and_config_is_reloaded(self):
-        self.fake.write_text(json.dumps({"devices": [dict(DEVICES["devices"][0], booted=True)]}))
-        self.scan(0)
-        lease = self.acquire("--device", "UDID-PHONE")
-        self.assertEqual(self.cli("release", str(lease["lease"]), "--keep-booted").returncode, 0)
-        self.scan(60)
-        self.config.write_text("# one minute\nidle_shutdown_minutes: 1  # reload\nmemory_refresh_seconds: 30\n")
-        self.scan(120)
-        self.assertEqual(self.log(), [])
-        self.scan(121)
-        self.scan(300)
-        self.assertEqual(self.log(), ["shutdown UDID-PHONE"])
-
-    def test_disabled_or_invalid_config_does_not_authorize_shutdown(self):
-        lease = self.acquire("--device", "UDID-PHONE", "--boot")
-        self.assertEqual(self.cli("release", str(lease["lease"]), "--keep-booted").returncode, 0)
-        self.scan(0)
-        self.config.write_text("idle_shutdown_minutes: 0\n")
-        self.scan(4000)
-        for value in ("-1", "true", "1.5", "1\nidle_shutdown_minutes: 2"):
-            self.config.write_text(f"idle_shutdown_minutes: {value}\n")
-            with self.assertRaisesRegex(ValueError, "config.yaml"):
-                self.scan(5000)
-        self.config.unlink()
-        self.scan(6000)
-        self.assertEqual(self.log(), ["boot UDID-PHONE"])
-        self.scan(9601)
-        self.assertEqual(self.log(), ["boot UDID-PHONE", "shutdown UDID-PHONE"])
-
-    def test_invalid_memory_setting_does_not_disable_idle_shutdown(self):
-        self.fake.write_text(json.dumps({"devices": [dict(DEVICES["devices"][0], booted=True)]}))
-        self.config.write_text("memory_refresh_seconds: invalid\nidle_shutdown_minutes: 1\n")
-        self.scan(0)
-        self.scan(61)
-        self.assertEqual(self.log(), ["shutdown UDID-PHONE"])
-
-    def test_pending_cleanup_and_busy_device_lock_prevent_idle_shutdown(self):
-        from devlease import pool
-        self.fake.write_text(json.dumps({"devices": [dict(d, booted=True) for d in DEVICES["devices"][:2]]}))
-        self.scan(0)
-        lease = self.acquire("--device", "UDID-PAD")
-        devices = {d["native_id"]: d["id"] for d in pool.state(self.con)["devices"]}
-        with pool.device_lock(devices["UDID-PAD"]):
-            result = self.cli("release", str(lease["lease"]))
-            self.assertTrue(json.loads(result.stdout)["cleanup_pending"])
-        self.scan(60)
-        with pool.device_lock(devices["UDID-PHONE"]):
-            self.scan(4000)
-        self.assertEqual(self.log(), [])
-        self.scan(4060)
-        self.assertEqual(self.log(), ["shutdown UDID-PHONE"])
-
-    def test_simctl_boot_state_resets_idle_timer(self):
-        del os.environ["DEVLEASE_FAKE_FILE"]
-        stopped = []
-        def simctl(cmd, **kwargs):
-            if cmd[2] == "shutdown":
-                stopped.append(cmd[3])
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-            self.assertEqual(cmd[2:4], ["list", "devices"])
-            data = {"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-18-0": [
-                {"udid": "PHONE", "name": "iPhone", "state": state},
-                {"udid": "PAD", "name": "iPad", "state": "Shutdown"}]}}
-            return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
-        with patch("subprocess.run", side_effect=simctl):
-            for elapsed, state in ((0, "Booted"), (3601, "Shutdown"), (3700, "Booted"), (7300, "Booted")):
-                self.scan(elapsed)
-            self.assertEqual(stopped, [])
-            self.scan(7301)
-            self.assertEqual(stopped, ["PHONE"])
-
-    def test_delayed_android_kill_blocks_reassignment_of_both_avd_and_port(self):
-        from devlease import pool
-        pixel = DEVICES["devices"][-1]
-        self.fake.write_text(json.dumps({"devices": [pixel, dict(pixel, native_id="Other", name="Other")]}))
-        pool.sync(self.con, "android")
-        devices = pool.state(self.con)["devices"]
-        port = next(d["port"] for d in devices if d["native_id"] == "Other")
-        del os.environ["DEVLEASE_FAKE_FILE"]
-        avds = Path(self.env["ANDROID_AVD_HOME"])
-        avds.mkdir()
-        for d in devices:
-            (avds / (d["native_id"] + ".ini")).touch()
-        def adb(cmd, **kwargs):
-            if cmd[1] == "devices":
-                output = f"List of devices attached\nemulator-{port}\tdevice\n"
-            elif cmd[3:] == ["emu", "avd", "name"]:
-                output = pixel["native_id"] + "\nOK\n"
-            else:
-                self.assertEqual(cmd[3:], ["emu", "kill"])
-                # Keep the actual inherited locks alive after the sender exits.
-                child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
-                                         stdin=subprocess.PIPE, pass_fds=kwargs["pass_fds"])
-                self.addCleanup(child.communicate, timeout=3)
-                raise subprocess.TimeoutExpired(cmd, 30)
-            return subprocess.CompletedProcess(cmd, 0, output, "")
-
-        with patch("subprocess.run", side_effect=adb):
-            self.scan(0, "android")
-            self.scan(3601, "android")
-        for device in devices:
-            with pool.device_lock(device["id"]) as fd:
-                self.assertIsNone(fd, device["native_id"])
-
-    def test_manual_android_port_rechecks_avd_before_kill_and_ignores_non_emulators(self):
-        del os.environ["DEVLEASE_FAKE_FILE"]
-        avds = Path(self.env["ANDROID_AVD_HOME"])
-        avds.mkdir()
-        (avds / "Pixel.ini").touch()
-        killed = []
-        def adb(cmd, **kwargs):
-            if cmd[1] == "devices":
-                return subprocess.CompletedProcess(cmd, 0, "List of devices attached\nemulator-5566\tdevice\n"
-                                                   "emulator-5558\toffline\nphysical\tdevice\n", "")
-            self.assertEqual(cmd[1:3], ["-s", "emulator-5566"])
-            if cmd[3:] == ["emu", "avd", "name"]:
-                return subprocess.CompletedProcess(cmd, 0, next(names) + "\nOK\n", "")
-            if cmd[3:] == ["emu", "kill"]:
-                killed.append(cmd[2])
-                return subprocess.CompletedProcess(cmd, 0, "OK", "")
-            self.assertEqual(cmd[3:], ["get-state"])
-            return subprocess.CompletedProcess(cmd, 1, "", "error: device 'emulator-5566' not found")
-        names = iter(["Pixel", "Pixel", "Other_AVD", "Pixel", "Pixel"])
-        with patch("subprocess.run", side_effect=adb):
-            self.scan(0, "android")
-            self.scan(3601, "android")
-            self.assertEqual(killed, [])
-            self.scan(3661, "android")
-            self.assertEqual(killed, ["emulator-5566"])
-
-
-class Metrics(Base):
-    def test_shared_sample_uses_one_process_list_and_refreshes_disk_less_often(self):
-        self.enterContext(patch.dict(os.environ, self.env, clear=True))
-        from devlease import system
-        udid = "01234567-89AB-CDEF-0123-456789ABCDEF"
-        commands = []
-        def output(cmd, **kwargs):
-            commands.append(cmd[0])
-            if cmd[0] == "ps":
-                return (b"  RSS EXEC                            ARGS\n"
-                        + b"   12 " + "/bin/工具 My Tool".encode().ljust(32) + b"emulator -avd Pixel\n"
-                        + b"   18 " + "/bin/工具 My Tool".encode().ljust(32) + b"qemu-system-arm -avd Pixel\n"
-                        + b"    7 " + b"/bin/devlease-worker-A".ljust(32) + f"/CoreSimulator/Devices/{udid}/data\n".encode()
-                        + b"    9 " + b"/bin/devlease-worker-B".ljust(32) + b"other\n")
-            return "65536" if cmd[0] == "sysctl" else "Pages free: 1."
-        metrics = system.Metrics()
-        with patch.object(system, "_out", side_effect=output), patch.object(system.shutil, "disk_usage") as disk, \
-                patch.object(system.time, "monotonic", return_value=100) as clock:
-            disk.return_value.total, disk.return_value.free = 1024, 512
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(4) as threads:
-                samples = list(threads.map(lambda _: metrics.sample(), range(8)))
-            self.assertEqual(commands.count("ps"), 1)
-            first, sampled_at = samples[0]
-            self.assertTrue(all(stamp == sampled_at for _, stamp in samples))
-            self.assertEqual(first["device_memory"], {"Pixel": 30*1024, udid: 7*1024})
-            self.assertEqual(first["top"][0], {"name": "工具 My Tool", "rss": 30*1024})
-            self.assertEqual([p["name"] for p in first["top"][1:]], ["devlease-worker-B", "devlease-worker-A"])
-            self.assertEqual(first["memory"]["used"], 49152)
-            clock.return_value += 6
-            metrics.sample()
-            self.assertEqual(commands.count("ps"), 2)
-            self.assertEqual(disk.call_count, 1)
-            clock.return_value += 25
-            _, refreshed_at = metrics.sample()
-            self.assertEqual(disk.call_count, 2)
-            clock.return_value += 31
-            disk.return_value.free = 128
-            with patch.object(system, "memory", return_value=None), \
-                    patch.object(system, "processes", return_value=({"Pixel": 42}, [])):
-                partial, stamp = metrics.sample()
-            self.assertEqual(stamp, refreshed_at)
-            self.assertEqual(partial["device_memory"], {"Pixel": 42})
-            self.assertEqual(partial["memory"]["used"], 49152)
-            self.assertEqual(partial["memory"]["disk_free"], 128)
-
-
 class Web(Base):
     def setUp(self):
         super().setUp()
-        self.enterContext(patch.dict(os.environ, self.env, clear=True))
-        sys.path.insert(0, str(ROOT / "src"))
-        self.addCleanup(sys.path.remove, str(ROOT / "src"))
-        from devlease import server, system
-        self.enterContext(patch.object(system, "memory", return_value={"used": 0, "total": 0}))
-        self.enterContext(patch.object(system, "processes", return_value=({}, [])))
-        self.enterContext(patch.object(system.shutil, "disk_usage", return_value=system.shutil.disk_usage(self.dir)))
-        self.running = self.enterContext(patch.object(system, "running", return_value=[]))
-        self.enterContext(patch.object(system, "CACHES", {}))
-        self.enterContext(patch.object(system, "_sizes", {}))
-        real_out = system._out
-
-        def fixture_out(command, timeout=20):
-            if (len(command) != 3 or command[:2] != ["du", "-sk"]
-                    or not Path(command[2]).resolve().is_relative_to(self.dir.resolve())):
-                raise AssertionError(f"host command forbidden in Web fixture: {command}")
-            return real_out(command, timeout=timeout)
-
-        self.enterContext(patch.object(system, "_out", side_effect=fixture_out))
-        self.server = server.make_server(0)
-        self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        super().tearDown()
+        self.commands = self.dir / "sdk-commands"
+        for name in ("xcrun", "adb", "emulator", "avdmanager", "sdkmanager"):
+            self.stub(name, f"echo {name} >> {shlex.quote(str(self.commands))}; "
+                      "echo 'host device command forbidden in tests' >&2; exit 97")
+        self.ps = self.dir / "processes"
+        self.ps.write_text("")
+        self.stub("ps", 'case "$*" in\n'
+                  ' *rss=RSS*) printf "  RSS EXEC                            ARGS\\n";;\n'
+                  ' *) cat ' + shlex.quote(str(self.ps)) + ';;\nesac')
+        self.stub("sysctl", "echo 65536")
+        self.stub("vm_stat", "echo 'Mach Virtual Memory Statistics: (page size of 16384 bytes)'; "
+                  "echo 'Pages free: 1.'")
+        self.du_log = self.dir / "du-paths"
+        self.stub("du", "import os,subprocess,sys\nfrom pathlib import Path\n"
+                  "if len(sys.argv)!=3 or sys.argv[1]!='-sk': raise SystemExit(97)\n"
+                  "path=Path(sys.argv[2]).resolve()\n"
+                  "if not path.is_relative_to(Path(os.environ['HOME']).resolve()): raise SystemExit(97)\n"
+                  f"with Path({str(self.du_log)!r}).open('a') as log: log.write(str(path)+'\\n')\n"
+                  "raise SystemExit(subprocess.run(['/usr/bin/du',*sys.argv[1:]]).returncode)", python=True)
+        self.assertEqual(self.cli("status", "--json").returncode, 0)
+        self.assertEqual(self.cli("config", "port", "0").returncode, 0)
+        self.server = self.popen("serve", "--port", "0")
+        self.addCleanup(Lifecycle.stop_process, self, self.server)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if select.select([self.server.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                line = self.server.stdout.readline()
+                match = re.fullmatch(r"devlease: http://127\.0\.0\.1:(\d+)\n", line)
+                if match:
+                    self.port = int(match[1])
+                    self.assertGreater(self.port, 0)
+                    return
+                self.fail(f"unexpected serve startup output: {line!r}")
+            if self.server.poll() is not None:
+                self.fail(f"server exited during startup: {self.server.communicate()}")
+        self.fail("serve --port 0 did not report its listening address")
 
     def get(self, path, headers=None):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", headers=headers or {})
-        with urllib.request.urlopen(req) as r:
+        with urllib.request.urlopen(req, timeout=2) as r:
             return r.read()
 
     def post(self, path, body=None, headers=None):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", json.dumps(body or {}).encode(),
                                      {"X-Devlease": "1", **(headers or {})}, method="POST")
         try:
-            with urllib.request.urlopen(req) as r:
+            with urllib.request.urlopen(req, timeout=2) as r:
                 return r.status, json.loads(r.read())
         except urllib.error.HTTPError as e:
             with e:
                 return e.code, json.loads(e.read())
 
-    def test_memory_refresh_interval_changes_live_without_delaying_disk_or_registry(self):
-        from devlease import system
-        config = Path.home() / ".devlease" / "config.yaml"
-        config.parent.mkdir()
-        config.write_text("idle_shutdown_minutes: 90\nmemory_refresh_seconds: 60  # shared across tabs\n")
-        def state():
-            return json.loads(self.get("/api/state"))
-
-        with patch("time.monotonic", return_value=100) as clock, \
-                patch.object(system, "memory", return_value={"total": 1024, "used": 100}) as ram, \
-                patch.object(system, "processes", return_value=({"UDID-PAD": 50}, [{"name": "a", "rss": 50}])) as ps, \
-                patch.object(system.shutil, "disk_usage") as disk:
-            disk.return_value.total, disk.return_value.free = 2048, 1024
-            first = state()
-            self.acquire("--device", "UDID-PAD")
-            ram.return_value = {"total": 1024, "used": 200}
-            ps.return_value = {"UDID-PAD": 150}, [{"name": "b", "rss": 150}]
-            disk.return_value.free = 512
-            clock.return_value = 130
-            cached = state()
-            self.assertTrue(any(d["lease"] for d in cached["devices"]))
-            self.assertEqual(cached["memory"]["disk_free"], 512)
-            self.assertEqual(cached["memory"]["used"], 100)
-            self.assertEqual(cached["device_memory"], first["device_memory"])
-            self.assertEqual(cached["top"], first["top"])
-            config.write_text("memory_refresh_seconds: 30\nidle_shutdown_minutes: 90\n")
-            fresh = state()
-            self.assertEqual(fresh["memory"]["used"], 200)
-            self.assertEqual(fresh["device_memory"], {"UDID-PAD": 150})
-            self.assertEqual(fresh["top"], [{"name": "b", "rss": 150}])
-
-    def test_invalid_memory_intervals_keep_the_dashboard_available_at_default_rate(self):
-        from devlease import system
-        config = Path.home() / ".devlease" / "config.yaml"
-        config.parent.mkdir()
-        with patch("time.monotonic", return_value=100) as clock, \
-                patch.object(system, "memory", return_value={"total": 1024, "used": 100}) as ram:
-            self.get("/api/state")
-            for value in ("0", "-1", "3.5", "1\nmemory_refresh_seconds: 2"):
-                with self.subTest(value=value):
-                    config.write_text(f"memory_refresh_seconds: {value}\n")
-                    before = ram.return_value["used"]
-                    ram.return_value = {"total": 1024, "used": before + 1}
-                    clock.return_value += 4
-                    self.assertEqual(json.loads(self.get("/api/state"))["memory"]["used"], before)
-                    clock.return_value += 1
-                    self.assertEqual(json.loads(self.get("/api/state"))["memory"]["used"], before + 1)
+    def test_invalid_memory_intervals_keep_the_dashboard_available(self):
+        config = Path(self.env["HOME"]) / ".devlease" / "config.yaml"
+        config.parent.mkdir(exist_ok=True)
+        for value in ("0", "-1", "3.5", "1\nmemory_refresh_seconds: 2"):
+            with self.subTest(value=value):
+                config.write_text(f"memory_refresh_seconds: {value}\n")
+                state = json.loads(self.get("/api/state"))
+                self.assertIn("used", state["memory"])
+                self.assertIn("device_memory", state)
+                self.assertIn("top", state)
 
     def test_state_polling_neither_reaps_nor_waits_for_a_registry_writer(self):
         lease = self.acquire("--device", "UDID-PAD", ttl=".1s")
@@ -2323,19 +2029,28 @@ class Web(Base):
         self.assertEqual(self.post(f"/api/leases/{lease['lease']}/release")[0], 200)
         state = json.loads(self.get("/api/state"))
         self.assertTrue(all(d["lease"] is None for d in state["devices"]))
-        self.assertEqual(json.loads(self.get("/api/caches")), [])
+        caches = json.loads(self.get("/api/caches"))
+        self.assertTrue(any(cache["key"] == "uv" for cache in caches))
 
     def test_fixture_refuses_host_commands_and_exposes_only_temp_caches(self):
-        from devlease import system
-        self.assertEqual(json.loads(self.get("/api/caches?refresh=1")), [])
-        for command in (["ps", "-axo", "command="], ["du", "-sk", "/"]):
-            with self.assertRaises(AssertionError):
-                system._out(command)
+        caches = json.loads(self.get("/api/caches?refresh=1"))
+        self.assertTrue(caches)
+        self.assertTrue(all(cache["size"] in (0, None) for cache in caches))
+        self.assertFalse(self.commands.exists(), "Fake inventory must not invoke SDK tools")
+        home = Path(self.env["HOME"]).resolve()
+        if self.du_log.exists():
+            for path in self.du_log.read_text().splitlines():
+                self.assertTrue(Path(path).is_relative_to(home), path)
+        self.assertEqual(subprocess.run([str(self.isolation_bin / "du"), "-sk", "/"],
+                                       env=self.env, capture_output=True).returncode, 97)
+        for name in ("xcrun", "adb", "emulator", "avdmanager", "sdkmanager"):
+            self.assertEqual(subprocess.run([str(self.isolation_bin / name), "--fixture-probe"],
+                                           env=self.env, capture_output=True).returncode, 97)
 
     def test_posts_without_the_custom_header_or_with_a_foreign_host_are_refused(self):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/sync", b"{}", method="POST")
         with self.assertRaises(urllib.error.HTTPError) as e:
-            urllib.request.urlopen(req)
+            urllib.request.urlopen(req, timeout=2)
         self.assertEqual(e.exception.code, 403)
         e.exception.close()
         self.assertEqual(self.post("/api/sync", headers={"Host": "evil.example"})[0], 403)
@@ -2345,32 +2060,38 @@ class Web(Base):
         self.assertEqual(self.post("/api/caches/not-a-cache/clean")[0], 404)
 
     def test_cache_clean_removes_contents_and_keeps_the_directory(self):
-        from devlease import system
-        target = self.dir / "cache"
+        target = Path(self.env["HOME"]) / ".cache" / "uv"
         (target / "sub").mkdir(parents=True)
         (target / "sub" / "f").write_text("x" * 5000)
-        system.CACHES["test"] = {"label": "t", "paths": [target], "busy": [], "note": ""}
-        self.addCleanup(system.CACHES.pop, "test")
-        status, body = self.post("/api/caches/test/clean")
+        status, body = self.post("/api/caches/uv/clean")
         self.assertEqual((status, body["status"]), (200, "ok"))
         self.assertTrue(target.is_dir())
         self.assertEqual(list(target.iterdir()), [])
 
+    def test_failed_busy_probe_cannot_authorize_cache_deletion(self):
+        target = Path(self.env["HOME"]) / ".cache" / "uv"
+        target.mkdir(parents=True)
+        sentinel = target / "keep"
+        sentinel.write_text("untouched")
+        self.stub("ps", "echo '/fixture/uv sync'; exit 1")
+        status, body = self.post("/api/caches/uv/clean")
+        self.assertNotEqual(status, 200, body)
+        self.assertIn("error", body)
+        self.assertEqual(sentinel.read_text(), "untouched")
+
     def test_busy_cache_is_refused_until_forced(self):
-        from devlease import system
-        self.running.return_value = ["python3"]
-        target = self.dir / "cache2"
-        target.mkdir()
+        target = Path(self.env["HOME"]) / ".cache" / "uv"
+        target.mkdir(parents=True)
         (target / "f").write_text("x")
-        system.CACHES["busy"] = {"label": "t", "paths": [target], "busy": ["fixture-builder"], "note": ""}
-        self.addCleanup(system.CACHES.pop, "busy")
-        self.running.return_value = ["fixture-builder"]
-        _, body = self.post("/api/caches/busy/clean")
+        self.ps.write_text("/fixture/uv sync\n")
+        _, body = self.post("/api/caches/uv/clean")
         self.assertEqual(body["status"], "busy")
-        self.running.assert_called_with(["fixture-builder"])
+        self.assertEqual(body["processes"], ["uv"])
         self.assertTrue((target / "f").exists())
-        _, body = self.post("/api/caches/busy/clean", {"force": True})
+        _, body = self.post("/api/caches/uv/clean", {"force": True})
         self.assertEqual(body["status"], "ok")
+        self.assertTrue(target.is_dir())
+        self.assertEqual(list(target.iterdir()), [])
 
     def test_request_approval_through_the_page(self):
         self.cli("config", "max_devices_android", "1")

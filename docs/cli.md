@@ -109,6 +109,9 @@ devlease request-device --kind android --name Pixel_9_API_36 \
 либо `devlease requests reject <id>`. Если подходящих образов Android нет, devlease покажет
 команду `sdkmanager` для ручной установки, но сам ничего не скачает.
 
+Код `0` у `requests approve` означает, что решение обработано. Проверяйте `status` в JSON:
+создание может завершиться со статусом `failed`. Для `request-device` этот статус даёт код `1`.
+
 ## Остальные команды
 
 - [`config`, `serve`, `service install` и `service uninstall`](configuration.md) — настройки и веб-интерфейс.

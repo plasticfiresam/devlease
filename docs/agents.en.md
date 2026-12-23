@@ -74,7 +74,9 @@ is checked on its own. A literal MR description in quotes or `--description "$(c
 is treated as text.
 
 The hook inspects command text, not external scripts or the identity of the
-lease holder. If the registry is broken or busy, the hook lets the command through with
+lease holder. Commands without device operations, such as `git status`, skip both registry
+and process checks. For probes and commands that require inspection, if the registry is
+broken or busy, the hook lets the command through with
 `REGISTRY_UNAVAILABLE`; this does not verify the guard or authorize device work. The hook's
 SQLite wait is capped at 0.2 seconds; it does not run shutdown or wait for a device cleaner.
 

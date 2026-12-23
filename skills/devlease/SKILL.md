@@ -202,10 +202,11 @@ An occupied device lock does not consume the backend attempt: retrying the lock 
 by `--wait` and does not repeat a failed backend call.
 
 `REGISTRY_UNAVAILABLE` from the CLI exits 1. Stop device work, restore access and verify
-`devlease status --json`, then the separate hook probe. The hook reports this diagnostic but
-keeps ordinary commands allowed, with a 0.2-second SQLite wait and no backend shutdown calls;
-this does not verify the guard or authorize device work. Process ancestry and locks use POSIX
-`ps`, `flock` and `waitid`. They coordinate trusted local processes, not hostile users with database or
+`devlease status --json`, then the separate hook probe. Commands without device operations
+skip registry and process checks. For commands requiring inspection, the hook reports registry
+failures but allows the command, with a 0.2-second SQLite wait and no backend shutdown calls.
+This does not verify the guard or authorize device work. Process ancestry and locks on macOS
+and Linux coordinate trusted local processes, not hostile users with database or
 process-control access.
 
 Selectors: `--profile phone|tablet|<part of the name>`, `--os 27.0` (iOS) or `--os 35` (Android API),
@@ -254,6 +255,9 @@ Result `exists` means a matching device is already there: use the `id` it return
 is ready, so `acquire` it. `pending` (exit 4) means the pool or the disk is at its limit and a human
 decides in the web page; continue with another task or report it. A different `--name` does not
 guarantee a fresh device: `exists` may return a matching model and OS under another name.
+
+For a human's `requests approve`, exit 0 means the decision was processed, not that creation
+succeeded. Read `status` in JSON. A `failed` result from `request-device` itself exits 1.
 
 If `failed` reports a missing Android image, retry the same request with a **listed local image**
 that fits the test, e.g. `--image 'system-images;android-36;google_apis_ps16k;arm64-v8a'`.

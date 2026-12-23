@@ -237,9 +237,19 @@ func TestRegistryRecoveryRunWritesCanRetryAfterSQLiteFailure(t *testing.T) {
 		t.Fatalf("failed run insertion published an event: %#v", row)
 	}
 	historyTestExec(t, db, "DROP TRIGGER interrupt_run")
+	// The insert succeeded but its journal entry did not. SQLite can reuse
+	// the rolled-back ID; the caller must not finalize the next client's run.
+	historyTestExec(t, db, `CREATE TRIGGER interrupt_event BEFORE INSERT ON lease_events
+		WHEN NEW.event='run-created' BEGIN SELECT RAISE(ABORT,'journal failed'); END`)
+	aborted, err := runCreated(db, 1, false)
+	registryRecoverySQLiteError(t, err)
+	historyTestExec(t, db, "DROP TRIGGER interrupt_event")
 	runID, err := runCreated(db, 1, false)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if aborted != 0 {
+		t.Fatalf("failed creation handed ID %d to the finalizer; next run has ID %d", aborted, runID)
 	}
 	before := registryRecoveryRow(t, db, "SELECT * FROM lease_runs WHERE id=?", runID)
 	historyTestExec(t, db, "CREATE TRIGGER interrupt_outcome BEFORE UPDATE ON lease_runs BEGIN SELECT RAISE(ABORT,'outcome write failed'); END")

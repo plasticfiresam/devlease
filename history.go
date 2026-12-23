@@ -91,7 +91,11 @@ func runCreated(db *DB, id int, borrowed bool) (int, error) {
 		runID = int(inserted)
 		return event(db, id, "run-created", Row{"run_id": runID})
 	})
-	return runID, err
+	// SQLite may reuse a rolled-back ID. Only a committed run can be finalized.
+	if err != nil {
+		return 0, err
+	}
+	return runID, nil
 }
 
 // runFinished records the first observed outcome and its event atomically.

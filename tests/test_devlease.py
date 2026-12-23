@@ -2825,6 +2825,29 @@ class Web(Base):
         _, body = self.post("/api/caches/busy/clean", {"force": True})
         self.assertEqual(body["status"], "ok")
 
+    def test_confirmation_from_before_a_short_lease_cannot_remove_the_reinstalled_app(self):
+        app = {"id": "com.demo.app", "name": "Demo", "type": "user"}
+        data = {"devices": [dict(DEVICES["devices"][0], booted=True)], "apps": {"UDID-PHONE": [app]}}
+        self.fake.write_text(json.dumps(data))
+        self.assertEqual(self.post("/api/sync")[0], 200)
+        device = json.loads(self.get("/api/state"))["devices"][0]
+        path = f"/api/devices/{device['id']}"
+        listed = self.post(path + "/apps")[1]
+        confirmed = {"app_id": app["id"], "confirm": True}
+        self.assertEqual(self.post(path + "/uninstall", confirmed)[0], 400)
+        lease = self.acquire("--device", "UDID-PHONE")
+        app["name"] = "Replacement"
+        self.fake.write_text(json.dumps(data))
+        self.assertEqual(self.cli("release", str(lease["lease"]), "--keep-booted").returncode, 0)
+        for generation in (listed["generation"], None, True):
+            with self.subTest(generation=generation):
+                status, _ = self.post(path + "/uninstall", dict(confirmed, generation=generation))
+                self.assertEqual(status, 400)
+        fresh = self.post(path + "/apps")[1]
+        self.assertEqual(fresh["apps"][0]["name"], "Replacement")
+        self.assertEqual(self.post(path + "/uninstall", dict(confirmed, generation=fresh["generation"]))[0], 200)
+        self.assertEqual(self.post(path + "/apps")[1]["apps"], [])
+
     def test_device_controls_api_preserves_leases_and_requires_confirmation(self):
         apps = [{"id": "com.demo.app", "name": "Demo", "type": "user"},
                 {"id": "com.demo.system", "type": "system"}, {"id": "com.demo.unknown"}]
@@ -2839,12 +2862,14 @@ class Web(Base):
             state = next(d for d in json.loads(self.get("/api/state"))["devices"] if d["id"] == device["id"])
             self.assertIsNone(state["lease"])
             self.assertEqual(state["runtime"]["state"], "running")
-            self.assertEqual(self.post(path + "/apps")[1]["apps"][0]["id"], "com.demo.app")
+            listed = self.post(path + "/apps")[1]
+            self.assertEqual(listed["apps"][0]["id"], "com.demo.app")
+            removal = {"app_id": "com.demo.app", "confirm": True, "generation": listed["generation"]}
             for confirm in (None, False, "true", 1):
-                self.assertEqual(self.post(path + "/uninstall", {"app_id": "com.demo.app", "confirm": confirm})[0], 400)
+                self.assertEqual(self.post(path + "/uninstall", dict(removal, confirm=confirm))[0], 400)
             for app_id in ("com.demo.system", "com.demo.unknown", "com.demo.missing", "com.demo;bad"):
-                self.assertNotEqual(self.post(path + "/uninstall", {"app_id": app_id, "confirm": True})[0], 200)
-            status, body = self.post(path + "/uninstall", {"app_id": "com.demo.app", "confirm": True})
+                self.assertNotEqual(self.post(path + "/uninstall", dict(removal, app_id=app_id))[0], 200)
+            status, body = self.post(path + "/uninstall", removal)
             self.assertEqual((status, body["status"]), (200, "ok"))
             self.assertNotIn("com.demo.app", [a["id"] for a in self.post(path + "/apps")[1]["apps"]])
             self.assertEqual(self.post(path + "/shutdown")[0], 200)
@@ -2853,7 +2878,7 @@ class Web(Base):
         for action in ("start", "shutdown", "apps", "uninstall"):
             self.assertEqual(self.post(f"/api/devices/{device['id']}/{action}",
                                        {"lease": lease["lease"], "holder": "test", "confirm": True,
-                                        "app_id": "com.demo.app"})[0], 400)
+                                        "app_id": "com.demo.app", "generation": lease["lease"]})[0], 400)
         self.assertIsNone(next(d for d in json.loads(self.get("/api/state"))["devices"]
                                if d["id"] == device["id"])["lease"]["released_at"])
 

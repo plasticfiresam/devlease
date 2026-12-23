@@ -36,7 +36,9 @@ devlease apps uninstall --kind ios --device EXACT-UDID com.example.app --yes
 
 `--device` accepts only the exact `native_id`: an iOS UDID or Android AVD name, not a display
 name, substring or Android serial. `list --json` returns an object with `device` (registry ID),
-`native_id`, `kind`, actual running `serial` and `apps`. Each app has `id`, nullable `name`,
+`native_id`, `kind`, actual running `serial`, `generation` (last lease ID or 0) and `apps`.
+If a lease intervenes after listing, the dashboard requires a fresh list and confirmation.
+Each app has `id`, nullable `name`,
 `type` (`user`, `system`, `unknown`) and a `removable` flag. Plain `list` prints type, ID and available display name.
 iOS supplies names where available; Android's package manager supplies package IDs only.
 

@@ -75,6 +75,29 @@ test('mobile free-device controls reflect runtime and leave a manual start free'
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
 })
 
+test('concurrent actions show the status of the action whose message is visible', async () => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers()
+  const off = { ...device, lease: null, runtime: { state: 'off' } }
+  const page = await openDashboard(async route => {
+    const url = route.request().url()
+    if (url.endsWith('/state')) return route.fulfill({ json: { ...state, devices: [off, { ...off, id: 9, name: 'Tablet' }] } })
+    if (url.endsWith('/8/start')) {
+      await first.promise
+      return route.fulfill({ status: 500, json: { error: 'Could not start phone' } })
+    }
+    await second.promise
+    return route.fulfill({ json: { status: 'ok' } })
+  })
+  for (const name of ['Pixel 9', 'Tablet']) {
+    await page.getByRole('row').filter({ hasText: name }).getByRole('button', { name: 'Start' }).click()
+  }
+  first.resolve()
+  await page.getByRole('alert').filter({ hasText: 'Could not start phone' }).waitFor()
+  second.resolve()
+  await page.getByRole('status').filter({ hasText: 'Started Tablet' }).waitFor()
+  assert.equal(await page.getByRole('alert').count(), 0)
+})
+
 test('unknown, leased and cleanup devices cannot be manually controlled', async () => {
   const unknown = { ...device, id: 9, name: 'Unknown device', native_id: 'Unknown', lease: null, runtime: { state: 'unknown' } }
   const cleanup = { ...device, id: 10, name: 'Cleanup device', native_id: 'Cleanup',
@@ -98,13 +121,13 @@ test('apps search, protection, explicit target confirmation and refreshed uninst
     if (req.url().endsWith('/state')) return route.fulfill({ json: { ...state, devices: [{ ...device, lease: null }] } })
     assert.equal(req.headers()['x-devlease'], '1')
     if (req.url().endsWith('/uninstall')) {
-      assert.deepEqual(req.postDataJSON(), { app_id: 'com.demo.app', confirm: true })
+      assert.deepEqual(req.postDataJSON(), { app_id: 'com.demo.app', confirm: true, generation: 42 })
       removed = true
       apps = apps.filter(app => app.id !== 'com.demo.app')
       return route.fulfill({ json: { status: 'ok' } })
     }
     assert.equal(req.url().endsWith('/devices/8/apps'), true)
-    return route.fulfill({ json: { device: 8, native_id: 'Pixel_9', apps } })
+    return route.fulfill({ json: { device: 8, native_id: 'Pixel_9', generation: 42, apps } })
   })
   await page.setViewportSize({ width: 390, height: 844 })
   await page.getByRole('button', { name: 'Apps', exact: true }).click()

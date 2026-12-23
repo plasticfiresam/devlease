@@ -82,8 +82,12 @@ class Handler(BaseHTTPRequestHandler):
         con = self.con
         try:
             if m := re.fullmatch(r"/api/devices/(\d+)/(start|shutdown|apps|uninstall)", self.path):
+                generation = body.get("generation") if m[2] == "uninstall" else None
+                if m[2] == "uninstall" and type(generation) is not int:
+                    raise pool.BadRequest("Refresh apps before confirming removal.")
                 return self._send(200, controls.operate(
-                    con, int(m[1]), m[2], app_id=body.get("app_id"), confirm=body.get("confirm")))
+                    con, int(m[1]), m[2], app_id=body.get("app_id"), confirm=body.get("confirm"),
+                    generation=generation))
             if m := re.fullmatch(r"/api/leases/(\d+)/release", self.path):
                 return self._send(200, pool.release(con, int(m[1]), source="web"))
             if m := re.fullmatch(r"/api/requests/(\d+)/(approve|reject)", self.path):

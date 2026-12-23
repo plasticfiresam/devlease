@@ -55,22 +55,17 @@ export function useRegistry() {
 
 export function useActions(refresh) {
   const [busy, setBusy] = useState(new Set())
-  const [message, setMessage] = useState('')
-  const [failed, setFailed] = useState(false)
+  const [notice, setNotice] = useState(null)
   const run = useCallback(async (key, action) => {
     setBusy(keys => new Set(keys).add(key))
-    setMessage('')
-    setFailed(false)
+    setNotice(null)
     try {
       const result = await action()
       if (result?.cleanup_pending) {
-        setFailed(true)
-        setMessage(result.cleanup_error || 'Shutdown pending. The device is still reserved.')
-      }
-      else if (result?.message) setMessage(result.message)
+        setNotice({ failed: true, message: result.cleanup_error || 'Shutdown pending. The device is still reserved.' })
+      } else if (result?.message) setNotice({ failed: false, message: result.message })
     } catch (e) {
-      setFailed(true)
-      setMessage(e.message)
+      setNotice({ failed: true, message: e.message })
     } finally {
       setBusy(keys => {
         const next = new Set(keys)
@@ -80,5 +75,5 @@ export function useActions(refresh) {
       refresh()
     }
   }, [refresh])
-  return { busy, run, message, failed, dismiss: () => setMessage('') }
+  return { busy, run, ...notice, dismiss: () => setNotice(null) }
 }

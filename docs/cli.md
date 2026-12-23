@@ -36,7 +36,9 @@ devlease apps uninstall --kind ios --device EXACT-UDID com.example.app --yes
 
 `--device` принимает только точный `native_id`: UDID iOS или имя Android AVD, не отображаемое
 имя, подстроку или Android serial. `list --json` возвращает объект с `device` (ID в реестре),
-`native_id`, `kind`, фактическим `serial` и массивом `apps`. У приложения есть `id`, `name`
+`native_id`, `kind`, фактическим `serial`, номером последней аренды `generation` (0, если её нет)
+и массивом `apps`. Если после загрузки списка устройство арендовали, веб-панель требует
+обновить список и подтвердить удаление заново. У приложения есть `id`, `name`
 (может быть `null`), `type` (`user`, `system`, `unknown`) и признак возможности удаления
 `removable`. Обычный `list` печатает тип, ID и
 доступное название. iOS предоставляет названия, Android package manager — только ID пакетов.

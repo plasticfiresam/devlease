@@ -99,7 +99,7 @@ devlease apps uninstall --kind ios --device EXACT-UDID com.example.app --yes
 
 These commands require a running free device and an exact native ID (iOS UDID or Android AVD
 name, not a display name/substring/Android serial). `list --json` returns `device` (registry ID),
-`kind`, `native_id`, actual `serial`, and `apps`: each has `id`, nullable `name`, `type`
+`kind`, `native_id`, actual `serial`, `generation` (last lease ID or 0), and `apps`: each has `id`, nullable `name`, `type`
 (`user`, `system`, `unknown`) and `removable`. Android does not supply display names. An empty array is a
 successful empty list, not discovery failure. Plain list prints type, ID and name if available.
 

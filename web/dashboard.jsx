@@ -119,7 +119,8 @@ function TimeLeft({ deadline }) {
 function AppsDialog({ device, unavailable, close, refresh }) {
   const dialog = useRef(null)
   const generation = useRef(0)
-  const [apps, setApps] = useState(null)
+  const [inventory, setInventory] = useState(null)
+  const apps = inventory?.apps
   const [query, setQuery] = useState('')
   const [loading, setLoading] = useState(false)
   const [removing, setRemoving] = useState('')
@@ -131,9 +132,9 @@ function AppsDialog({ device, unavailable, close, refresh }) {
     setError('')
     try {
       const result = await api(`devices/${device.id}/apps`, {}, signal)
-      if (version === generation.current) setApps(result.apps)
+      if (version === generation.current) setInventory(result)
     } catch (e) {
-      if (!signal?.aborted && version === generation.current) { setApps(null); setError(e.message) }
+      if (!signal?.aborted && version === generation.current) { setInventory(null); setError(e.message) }
     } finally {
       if (version === generation.current) setLoading(false)
     }
@@ -151,7 +152,7 @@ function AppsDialog({ device, unavailable, close, refresh }) {
     setError('')
     setMessage('')
     try {
-      await api(`devices/${device.id}/uninstall`, { app_id: app.id, confirm: true })
+      await api(`devices/${device.id}/uninstall`, { app_id: app.id, confirm: true, generation: inventory.generation })
       if (version !== generation.current) return
       setMessage(`Uninstalled ${app.id}.`)
       await load()

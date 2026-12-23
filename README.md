@@ -168,7 +168,7 @@ python3 -m unittest discover -s tests -v
 
 ```sh
 baseline=$(mktemp -d)
-git archive c78aeb8d7b24cdea16125b0f89db3d42f1fdc865 src/devlease | tar -xf - -C "$baseline"
+git archive 6cc9d406bec3004431a9f397b32b9e5226e051d8 src/devlease | tar -xf - -C "$baseline"
 python3 scripts/parity.py --baseline "$baseline"
 ```
 

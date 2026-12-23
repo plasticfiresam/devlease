@@ -176,7 +176,9 @@ def interchange(writer, reader):
     acquired = writer.json(*ACQUIRE)
     require(reader.json("config", "min_free_gb"), {"min_free_gb": 0}, "cross-client setting")
     state = reader.json("status", "--json")
-    active = next(d["lease"] for d in state["devices"] if d["kind"] == "ios")
+    device = next(d for d in state["devices"] if d["kind"] == "ios")
+    require(device["last_lease_id"], acquired["lease"], "cross-client app generation")
+    active = device["lease"]
     require((active["id"], active["holder"], active["expires_at"]),
             (acquired["lease"], "parity", acquired["expires_at"]), "cross-client active lease")
     renewed = reader.json("renew", str(acquired["lease"]), "--ttl", "10m")
@@ -187,6 +189,15 @@ def interchange(writer, reader):
     reader.json("release", str(acquired["lease"]))
     require(writer.canonical(writer.json("history", "--json")),
             reader.canonical(reader.json("history", "--json")), "cross-client journal")
+    with writer.server() as server:
+        path = f"/api/devices/{device['id']}"
+        server.request("POST", path + "/start", {"X-Devlease": "1"}, 200)
+        current = next(d for d in reader.json("status", "--json")["devices"] if d["kind"] == "ios")
+        require((current["runtime"]["state"], current["runtime"]["serial"], current["lease"]),
+                ("running", device["native_id"], None), "cross-client runtime")
+        listed = reader.json("apps", "list", "--kind", "ios", "--device", device["native_id"], "--json")
+        require(listed["generation"], acquired["lease"], "cross-client generation after release")
+        server.request("POST", path + "/shutdown", {"X-Devlease": "1"}, 200)
     # Expiry also has to be observable across clients without a Go-specific notification.
     reader.json(*ACQUIRE)
     with sqlite3.connect(writer.db) as con:
@@ -198,6 +209,9 @@ def interchange(writer, reader):
 
 def http_scenario(client):
     """Exercise deterministic HTTP bodies and mutation status codes, never real cache cleanup."""
+    apps = [{"id": "com.example.demo", "name": "Demo", "type": "user"},
+            {"id": "com.example.protected", "type": "system"}]
+    client.fake.write_text(json.dumps({**DEVICES, "apps": {d["native_id"]: apps for d in DEVICES["devices"]}}))
     # Feed identical samples to both parsers, including on Linux where the
     # macOS vm_stat utility does not exist. Resource probes use a separate client.
     tools = client.root / "metrics"
@@ -254,6 +268,36 @@ def http_scenario(client):
         released, _ = server.request("POST", f"/api/leases/{lease['lease']}/release", {"X-Devlease": "1"}, 200)
         require((released["end_reason"], released["cleanup_pending"]), ("released", False), "HTTP release")
         transcript.append(("release", client.canonical(released)))
+        for device in registry["devices"]:
+            transcript.extend(device_controls(client, server, device))
+    return transcript
+
+
+def device_controls(client, server, device):
+    """Compare power, exact app identity, stale generation and confirmed removal on both SDKs."""
+    transcript = []
+    path = f"/api/devices/{device['id']}/"
+    args = ("--kind", device["kind"], "--device", device["native_id"])
+
+    def post(action, code=200, **payload):
+        result, _ = server.request("POST", path + action, {"X-Devlease": "1"}, code, payload=payload)
+        transcript.append((path + action, code, client.canonical(result)))
+        return result
+
+    post("start")
+    listed = post("apps")
+    require(client.json("apps", "list", *args, "--json"), listed, "CLI and HTTP app inventory")
+    transcript.append(("plain list", client.invoke("apps", "list", *args).stdout))
+    generation = listed["generation"]
+    require(generation, device["last_lease_id"] or 0, "inventory generation")
+    target = "com.example.demo"
+    post("uninstall", 400, app_id=target, generation=generation)
+    post("uninstall", 400, app_id=target, confirm=True, generation=generation - 1)
+    post("uninstall", 500, app_id="com.example.protected", confirm=True, generation=generation)
+    post("uninstall", app_id=target, confirm=True, generation=generation)
+    require([a["id"] for a in post("apps")["apps"]], ["com.example.protected"], "remaining apps")
+    post("shutdown")
+    post("apps", 400)
     return transcript
 
 

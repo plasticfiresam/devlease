@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 //go:embed src/devlease/dashboard.html
@@ -25,6 +27,7 @@ var (
 	webReleasePath  = regexp.MustCompile(`^/api/leases/([0-9]+)/release$`)
 	webDecisionPath = regexp.MustCompile(`^/api/requests/([0-9]+)/(approve|reject)$`)
 	webCachePath    = regexp.MustCompile(`^/api/caches/([\w-]+)/clean$`)
+	webDevicePath   = regexp.MustCompile(`^/api/devices/([0-9]+)/(start|shutdown|apps|uninstall)$`)
 )
 
 type webHandler struct {
@@ -90,6 +93,9 @@ func webTruthy(value any) bool {
 		return value
 	case float64:
 		return value != 0
+	case json.Number:
+		number, _ := strconv.ParseFloat(string(value), 64)
+		return number != 0
 	case string:
 		return value != ""
 	case []any:
@@ -166,31 +172,57 @@ func (h *webHandler) sendState(w http.ResponseWriter) {
 	webSend(w, http.StatusOK, data, "application/json", stamp)
 }
 
-func (h *webHandler) post(w http.ResponseWriter, r *http.Request, path string) {
-	body := map[string]any{}
-	// The panel accepts only an optional force flag; bound retained browser input.
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+// webPostBody preserves integer syntax for uninstall generations. A float,
+// boolean or string must never become a valid inventory generation.
+func webPostBody(w http.ResponseWriter, r *http.Request) (map[string]any, error) {
+	const limit = 16384
+	if r.ContentLength > limit {
+		return nil, bad("invalid request size")
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
-		code := http.StatusBadRequest
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			code = http.StatusRequestEntityTooLarge
+			return nil, bad("invalid request size")
 		}
-		webJSON(w, code, Row{"error": "invalid request body"})
-		return
+		return nil, bad("invalid JSON request")
 	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &body); err != nil {
-			webJSON(w, http.StatusBadRequest, Row{"error": "invalid JSON"})
-			return
-		}
+	if len(raw) == 0 {
+		return map[string]any{}, nil
+	}
+	if !utf8.Valid(raw) {
+		return nil, bad("invalid JSON request")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, bad("invalid JSON request")
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, bad("invalid JSON request")
+	}
+	body, ok := value.(map[string]any)
+	if !ok {
+		return nil, bad("expected a JSON object")
+	}
+	return body, nil
+}
+
+func (h *webHandler) post(w http.ResponseWriter, r *http.Request, path string) {
+	body, err := webPostBody(w, r)
+	if err != nil {
+		webError(w, err)
+		return
 	}
 	if match := webCachePath.FindStringSubmatch(path); match != nil {
 		h.cleanCache(w, match[1], webTruthy(body["force"]))
 		return
 	}
 	releaseMatch, decisionMatch := webReleasePath.FindStringSubmatch(path), webDecisionPath.FindStringSubmatch(path)
-	if releaseMatch == nil && decisionMatch == nil && path != "/api/sync" {
+	deviceMatch := webDevicePath.FindStringSubmatch(path)
+	if releaseMatch == nil && decisionMatch == nil && deviceMatch == nil && path != "/api/sync" {
 		webJSON(w, http.StatusNotFound, Row{"error": "not found"})
 		return
 	}
@@ -200,7 +232,12 @@ func (h *webHandler) post(w http.ResponseWriter, r *http.Request, path string) {
 		return
 	}
 	defer closeWebDB(db)
-	result, err := webRegistryAction(db, releaseMatch, decisionMatch)
+	var result any
+	if deviceMatch != nil {
+		result, err = webDeviceAction(db, deviceMatch, body)
+	} else {
+		result, err = webRegistryAction(db, releaseMatch, decisionMatch)
+	}
 	if err != nil {
 		if path == "/api/sync" {
 			webJSON(w, http.StatusInternalServerError, Row{"error": err.Error()})
@@ -210,6 +247,28 @@ func (h *webHandler) post(w http.ResponseWriter, r *http.Request, path string) {
 		return
 	}
 	webJSON(w, http.StatusOK, result)
+}
+
+func webDeviceAction(db *DB, match []string, body map[string]any) (Row, error) {
+	id, err := strconv.Atoi(match[1])
+	if err != nil {
+		return nil, bad("invalid device id")
+	}
+	op := deviceOperation{Action: match[2]}
+	op.AppID, _ = body["app_id"].(string)
+	op.Confirm, _ = body["confirm"].(bool)
+	if op.Action == "uninstall" {
+		number, ok := body["generation"].(json.Number)
+		if !ok {
+			return nil, bad("Refresh apps before confirming removal.")
+		}
+		generation, err := strconv.Atoi(string(number))
+		if err != nil {
+			return nil, bad("Refresh apps before confirming removal.")
+		}
+		op.Generation = &generation
+	}
+	return operateDevice(db, id, op)
 }
 
 func (h *webHandler) cleanCache(w http.ResponseWriter, key string, force bool) {
@@ -243,7 +302,7 @@ func webRegistryAction(db *DB, releaseMatch, decisionMatch []string) (any, error
 		return decide(db, id, decisionMatch[2] == "approve")
 	default:
 		for _, kind := range kinds {
-			if err := syncDevices(context.Background(), db, kind, true); err != nil {
+			if err := refreshDevices(db, kind); err != nil {
 				return nil, fmt.Errorf("%s: %w", kind, err)
 			}
 		}
@@ -348,7 +407,7 @@ func (d *webRegistryDiscovery) scan(monitor *idleMonitor, kind string) (time.Tim
 	if err := errors.Join(scanErr, db.Close()); err != nil {
 		return time.Time{}, err
 	}
-	return d.clock().Add(seconds(max(0, next-now()))), nil
+	return d.clock().Add(seconds(min(30, max(0, next-now())))), nil
 }
 
 func (d *webRegistryDiscovery) run(ctx context.Context) {
@@ -368,7 +427,7 @@ func (d *webRegistryDiscovery) run(ctx context.Context) {
 				// An observation gap resets only the affected platform.
 				delete(monitor.observations, kind)
 				reportWebError("devlease: cannot scan %s for idle devices: %v\n", kind, err)
-				next = d.clock().Add(time.Minute)
+				next = d.clock().Add(30 * time.Second)
 			}
 			due[kind] = next
 		}

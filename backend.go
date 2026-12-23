@@ -35,26 +35,29 @@ func listDevices(ctx context.Context, kind string) ([]Device, error) {
 	return backendListAndroid()
 }
 
-// runningDevices returns each observed instance, not one entry per native ID.
-// In particular, the same Android AVD can run on multiple console ports.
-func runningDevices(kind string, inventory []Device) ([]Device, error) {
+// observeDevices reports power independently of registry reservations. Ambiguous
+// Android identities and transitional iOS phases never authorize an operation.
+func observeDevices(kind string, inventory []Device) (map[string]runtimeObservation, error) {
 	if kind != "ios" && kind != "android" {
 		return nil, bad("unknown device kind: %s", kind)
 	}
 	if path := os.Getenv("DEVLEASE_FAKE_FILE"); path != "" {
-		return backendRunningFake(path, kind, inventory)
+		return backendObserveFake(path, kind, inventory)
 	}
 	if kind == "android" {
-		return backendRunningAndroid(inventory)
+		return backendObserveAndroid(inventory)
 	}
-	running := make([]Device, 0)
+	observed := make(map[string]runtimeObservation, len(inventory))
 	for _, device := range inventory {
+		state := device.RuntimeState
 		if device.Booted {
-			device.Kind, device.Port = kind, 0
-			running = append(running, device)
+			state = "running"
+		} else if state != "off" {
+			state = "unknown"
 		}
+		observed[device.NativeID] = power(state, 0, "")
 	}
-	return running, nil
+	return observed, nil
 }
 
 func verifyAssignmentContext(ctx context.Context, d Device) error {
@@ -64,6 +67,9 @@ func verifyAssignmentContext(ctx context.Context, d Device) error {
 	if path := os.Getenv("DEVLEASE_FAKE_FILE"); path != "" {
 		if err := fakeOperation(ctx, path, "verify_assignment"); err != nil {
 			return err
+		}
+		if d.Kind == "android" {
+			return backendVerifyAssignmentFake(ctx, path, d)
 		}
 	}
 	if d.Kind != "android" {
@@ -77,12 +83,6 @@ func verifyAssignmentContext(ctx context.Context, d Device) error {
 	}
 	if probeErr == nil && idle[d.Port] {
 		return nil
-	}
-	if os.Getenv("DEVLEASE_FAKE_FILE") != "" {
-		if probeErr != nil {
-			return probeErr
-		}
-		return fmt.Errorf("emulator port in use by another AVD")
 	}
 	adb, err := sdkTool("platform-tools", "adb")
 	if err != nil {

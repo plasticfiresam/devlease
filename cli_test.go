@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +13,109 @@ import (
 
 	"github.com/mattn/go-sqlite3"
 )
+
+func TestCLIRejectsInvalidAppsArgumentsBeforeOpeningRegistry(t *testing.T) {
+	for _, args := range [][]string{
+		{"apps"},
+		{"apps", "remove", "--kind", "ios", "--device", "PHONE"},
+		{"apps", "list", "--device", "PHONE"},
+		{"apps", "list", "--kind", "other", "--device", "PHONE"},
+		{"apps", "list", "--kind", "ios"},
+		{"apps", "list", "--kind", "ios", "--device", ""},
+		{"apps", "list", "--kind", "ios", "--device", "--json"},
+		{"apps", "list", "--kind", "ios", "--device", "PHONE", "extra"},
+		{"apps", "list", "--kind", "ios", "--device", "PHONE", "--yes"},
+		{"apps", "uninstall", "--kind", "ios", "--device", "PHONE"},
+		{"apps", "uninstall", "--kind", "ios", "--device", "PHONE", "com.demo.app", "extra", "--yes"},
+		{"apps", "uninstall", "--kind", "ios", "--device", "PHONE", "com.demo.app", "--json"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			home := t.TempDir()
+			registry := filepath.Join(home, "registry")
+			t.Setenv("HOME", home)
+			t.Setenv("DEVLEASE_DIR", registry)
+			t.Setenv("DEVLEASE_FAKE_FILE", filepath.Join(home, "missing-fake.json"))
+			if _, err := dispatch(args); !isBad(err) {
+				t.Fatalf("dispatch error = %v, want usage error", err)
+			}
+			if _, err := os.Stat(registry); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("registry touched before argument validation: %v", err)
+			}
+		})
+	}
+}
+
+func TestParseCLIAppsUninstallPreservesExactTargetAndConfirmation(t *testing.T) {
+	for _, confirmed := range []bool{false, true} {
+		args := []string{"apps", "uninstall", "--kind", "android", "--device", "Pixel_8_API_35", "com.demo.app"}
+		if confirmed {
+			args = append(args, "--yes")
+		}
+		command, err := parseCLI(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if command.appKind != "android" || command.appDevice != "Pixel_8_API_35" || command.appOperation.Action != "uninstall" || command.appOperation.AppID != "com.demo.app" || command.appOperation.Confirm != confirmed {
+			t.Fatalf("uninstall target or confirmation changed: %#v", command)
+		}
+	}
+}
+
+func TestCLIAppsListPlainAndJSON(t *testing.T) {
+	serviceTestHome(t)
+	t.Setenv("DEVLEASE_DIR", filepath.Join(t.TempDir(), "registry"))
+	fixture := filepath.Join(t.TempDir(), "devices.json")
+	if err := os.WriteFile(fixture, []byte(`{"devices":[{"kind":"ios","native_id":"PHONE","name":"Demo phone","profile":"phone","booted":true}],"apps":{"PHONE":[{"id":"com.demo.app","name":"Demo","type":"user"},{"id":"com.demo.unknown"}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEVLEASE_FAKE_FILE", fixture)
+	for _, asJSON := range []bool{false, true} {
+		t.Run(fmt.Sprint(asJSON), func(t *testing.T) {
+			output, err := os.CreateTemp(t.TempDir(), "stdout")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := output.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			previous := os.Stdout
+			os.Stdout = output
+			defer func() { os.Stdout = previous }()
+			args := []string{"apps", "list", "--kind", "ios", "--device", "PHONE"}
+			if asJSON {
+				args = append(args, "--json")
+			}
+			code, err := dispatch(args)
+			os.Stdout = previous
+			if err != nil || code != 0 {
+				t.Fatalf("apps list = %d, %v", code, err)
+			}
+			if _, err := output.Seek(0, io.SeekStart); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := io.ReadAll(output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if asJSON {
+				var result struct {
+					NativeID string         `json:"native_id"`
+					Apps     []installedApp `json:"apps"`
+				}
+				if err := json.Unmarshal(raw, &result); err != nil {
+					t.Fatal(err)
+				}
+				if result.NativeID != "PHONE" || len(result.Apps) != 2 || result.Apps[0].ID != "com.demo.app" || !result.Apps[0].Removable {
+					t.Fatalf("apps JSON = %s", raw)
+				}
+			} else if want := "user     com.demo.app  Demo\nunknown  com.demo.unknown  \n"; string(raw) != want {
+				t.Fatalf("plain apps = %q, want %q", raw, want)
+			}
+		})
+	}
+}
 
 func TestParseCLIUsesDecimalIntegerFlags(t *testing.T) {
 	tests := []struct {

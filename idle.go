@@ -1,11 +1,10 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
-	"sort"
+	"strconv"
 	"time"
 )
 
@@ -23,19 +22,19 @@ func (e *idleRegistryError) Unwrap() error { return e.error }
 // platform must never erase the other platform's running instances or history.
 type idleObservation struct {
 	since     map[idleKey]time.Time
+	boots     map[int]string
 	lastLease int
 }
 
 type idleMonitor struct {
 	observations map[string]*idleObservation
 	clock        func() time.Time
-	list         func(context.Context, string) ([]Device, error)
-	running      func(string, []Device) ([]Device, error)
-	stop         func(Device, []*os.File, time.Time) error
+	runtimeScanner
+	stop func(Device, []*os.File, time.Time) error
 }
 
 func newIdleMonitor() *idleMonitor {
-	return &idleMonitor{observations: make(map[string]*idleObservation), clock: time.Now, list: listDevices, running: runningDevices, stop: shutdownDevice}
+	return &idleMonitor{observations: make(map[string]*idleObservation), clock: time.Now, runtimeScanner: newRuntimeScanner(), stop: shutdownDevice}
 }
 
 func idleBusy(db *DB) (map[int]bool, error) {
@@ -64,21 +63,24 @@ func idleLeasedSince(db *DB, lastLease int) (map[int]bool, error) {
 
 type idleRegistrySnapshot struct {
 	devices   map[string]Device
+	boots     map[int]string
 	busy      map[int]bool
 	changed   map[int]bool
 	lastLease int
 }
 
 func idleReadRegistry(db *DB, kind string, lastLease int, hasPrevious bool) (idleRegistrySnapshot, error) {
-	registry := idleRegistrySnapshot{devices: make(map[string]Device)}
+	registry := idleRegistrySnapshot{devices: make(map[string]Device), boots: make(map[int]string)}
 	err := db.Snapshot(func() error {
-		rows, err := db.All("SELECT id,kind,native_id,port FROM devices WHERE kind=? AND present=1", kind)
+		rows, err := db.All(`SELECT d.id,d.kind,d.native_id,d.port,s.value AS boot FROM devices d
+			LEFT JOIN settings s ON s.key='manual_boot_' || d.id WHERE d.kind=? AND d.present=1`, kind)
 		if err != nil {
 			return err
 		}
 		for _, row := range rows {
 			device := deviceFromRow(row)
 			registry.devices[device.NativeID] = device
+			registry.boots[device.ID] = row.S("boot")
 		}
 		registry.busy, err = idleBusy(db)
 		if err != nil {
@@ -111,11 +113,8 @@ func (m *idleMonitor) scan(db *DB, kind string) (float64, error) {
 	}
 	previous := observation.since
 	observation.since = make(map[idleKey]time.Time)
-	inventory, err := m.list(context.Background(), kind)
+	observed, err := m.refresh(db, kind)
 	if err != nil {
-		return 0, err
-	}
-	if err = registerDevices(context.Background(), db, kind, inventory); err != nil {
 		return 0, err
 	}
 	synced, err := db.One("SELECT value FROM settings WHERE key=?", "synced_"+kind)
@@ -133,11 +132,7 @@ func (m *idleMonitor) scan(db *DB, kind string) (float64, error) {
 	if timeout == 0 {
 		return due, nil
 	}
-	running, err := m.running(kind, inventory)
-	if err != nil {
-		return 0, err
-	}
-	if len(running) == 0 {
+	if len(observed) == 0 {
 		observation.lastLease = 0
 		return due, nil
 	}
@@ -146,19 +141,21 @@ func (m *idleMonitor) scan(db *DB, kind string) (float64, error) {
 		return 0, err
 	}
 	observation.lastLease = registry.lastLease
+	lastBoots := observation.boots
+	observation.boots = registry.boots
 	clock := m.clock()
-	for _, instance := range running {
-		device, ok := registry.devices[instance.NativeID]
-		if !ok || registry.busy[device.ID] {
+	for nativeID, instance := range observed {
+		device, ok := registry.devices[nativeID]
+		if !ok || instance.State != "running" || registry.busy[device.ID] {
 			continue
 		}
-		key := idleKey{device.ID, instance.Port}
+		key := idleKey{device.ID, instance.port()}
 		since, ok := previous[key]
-		if !ok || registry.changed[key.id] {
+		if !ok || registry.changed[key.id] || lastBoots[key.id] != registry.boots[key.id] {
 			since = clock
 		}
 		if clock.Sub(since).Seconds() > float64(timeout) {
-			stopped, err := m.shutdown(db, device, instance.Port, observation.lastLease)
+			stopped, err := m.shutdown(db, device, key.port, observation)
 			var registryError *idleRegistryError
 			if errors.As(err, &registryError) {
 				return 0, err
@@ -166,7 +163,7 @@ func (m *idleMonitor) scan(db *DB, kind string) (float64, error) {
 			if err != nil {
 				// Diagnostics are best effort; a failed SDK shutdown must not
 				// prevent observing the remaining devices.
-				_, _ = fmt.Fprintf(os.Stderr, "devlease: idle shutdown failed for %s: %v\n", instance.NativeID, err)
+				_, _ = fmt.Fprintf(os.Stderr, "devlease: idle shutdown failed for %s: %v\n", nativeID, err)
 			} else if stopped {
 				continue
 			}
@@ -176,88 +173,43 @@ func (m *idleMonitor) scan(db *DB, kind string) (float64, error) {
 	return due, nil
 }
 
-// shutdown acquires the writer lock first to see an acquisition's final commit.
-// Android may run on another registry device's assigned port: reserve both
-// identities. Keep every lock through SDK children, but not the SQLite writer.
-func (m *idleMonitor) shutdown(db *DB, device Device, port, lastLease int) (bool, error) {
-	locks := make([]*os.File, 0, 2)
-	defer func() {
-		for _, lock := range locks {
-			// Lock release is best effort after the SDK operation; inherited
-			// copies continue protecting any surviving command descendants.
-			_ = lock.Close()
-		}
-	}()
-	ready, operationError := false, false
-	err := db.Tx(func() error {
-		var observedPort any
-		if device.Kind == "android" {
-			observedPort = port
-		}
-		rows, err := db.All("SELECT id FROM devices WHERE (id=? AND present=1) OR (kind='android' AND port=? AND id!=?)", device.ID, observedPort, device.ID)
-		if err != nil {
-			return err
-		}
-		busy, err := idleBusy(db)
-		if err != nil {
-			return err
-		}
-		changed, err := idleLeasedSince(db, lastLease)
-		if err != nil {
-			return err
-		}
-		ids := make([]int, 0, len(rows))
-		present := false
-		for _, row := range rows {
-			id := row.I("id")
-			if id == device.ID {
-				present = true
-			}
-			if busy[id] || changed[id] {
-				return nil
-			}
-			ids = append(ids, id)
-		}
-		if !present {
-			return nil
-		}
-		sort.Ints(ids)
-		for _, id := range ids {
-			lock, err := lockDevice(id, 0)
-			if err != nil {
-				operationError = true
-				return err
-			}
-			if lock == nil {
-				return nil
-			}
-			locks = append(locks, lock)
-		}
-		for _, id := range ids {
-			busy, err := ownedBusy(id)
-			if err != nil {
-				operationError = true
-				return err
-			}
-			if busy {
-				return nil
-			}
-		}
-		ready = true
-		return nil
-	})
+// revalidate closes the gap between the idle snapshot and lock acquisition.
+// Even a lease that has already ended or a start on a running device counts.
+func (o *idleObservation) revalidate(db *DB, id int, rows []Row) error {
+	boot, err := db.One("SELECT value FROM settings WHERE key=?", "manual_boot_"+strconv.Itoa(id))
 	if err != nil {
-		if !operationError {
-			return false, &idleRegistryError{err}
-		}
-		return false, err
+		return err
 	}
-	if !ready {
-		return false, nil
+	if boot.S("value") != o.boots[id] {
+		return bad("device started since last observation")
+	}
+	changed, err := idleLeasedSince(db, o.lastLease)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if changed[row.I("id")] {
+			return bad("device leased since last observation")
+		}
+	}
+	return nil
+}
+
+func (m *idleMonitor) shutdown(db *DB, device Device, port int, observation *idleObservation) (bool, error) {
+	var locks deviceLocks
+	defer locks.close()
+	if err := locks.reserve(db, device, port, observation); err != nil {
+		if isBad(err) {
+			return false, nil
+		}
+		return false, &idleRegistryError{err}
 	}
 	device.Port = port
-	if err := m.stop(device, locks, time.Now().Add(30*time.Second)); err != nil {
+	if err := m.stop(device, locks.files, time.Now().Add(30*time.Second)); err != nil {
 		return false, err
+	}
+	if err := updateRuntime(db, device, power("off", 0, ""), false); err != nil {
+		return false, &idleRegistryError{err}
 	}
 	// Reporting cannot change the completed shutdown or its registry state.
 	_, _ = fmt.Printf("devlease: shut down idle %s device %s\n", device.Kind, device.NativeID)

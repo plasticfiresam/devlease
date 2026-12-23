@@ -58,9 +58,10 @@ esac`)
 	if len(inventory) != 2 || inventory[0].Kind != "ios" || inventory[0].OS != "18.2" || inventory[1].Profile != "tablet" {
 		t.Fatalf("inventory: %#v", inventory)
 	}
-	running, err := runningDevices("ios", inventory)
-	if err != nil || !reflect.DeepEqual(running, []Device{inventory[0]}) {
-		t.Fatalf("running: %#v, %v", running, err)
+	observed, err := observeDevices("ios", inventory)
+	want := map[string]runtimeObservation{"PHONE": power("running", 0, ""), "PAD": power("unknown", 0, "")}
+	if err != nil || !reflect.DeepEqual(observed, want) {
+		t.Fatalf("runtime: %#v, %v", observed, err)
 	}
 	if err := bootDeviceContext(context.Background(), Device{Kind: "ios", NativeID: "PHONE"}, nil, time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
@@ -74,7 +75,7 @@ esac`)
 	}
 }
 
-func TestBackendAndroidInventoryAndRunning(t *testing.T) {
+func TestBackendAndroidInventoryAndRuntime(t *testing.T) {
 	root := backendTestEnv(t)
 	for _, name := range []string{"Pixel", "Pixel_C", "Other"} {
 		path := filepath.Join(root, "avds", name+".ini")
@@ -110,11 +111,14 @@ fi`)
 	if len(inventory) != 3 || inventory[2].Kind != "android" || inventory[2].Profile != "tablet" || inventory[2].OS != "35" {
 		t.Fatalf("inventory: %#v", inventory)
 	}
-	running, err := runningDevices("android", inventory)
-	want := inventory[1]
-	want.Port, want.Booted = 5566, true
-	if err != nil || !reflect.DeepEqual(running, []Device{want}) {
-		t.Fatalf("running: %#v, %v", running, err)
+	observed, err := observeDevices("android", inventory)
+	want := map[string]runtimeObservation{
+		"Pixel":   power("running", 5566, ""),
+		"Pixel_C": power("unknown", 0, "Offline or unidentified emulator"),
+		"Other":   power("unknown", 0, "Offline or unidentified emulator"),
+	}
+	if err != nil || !reflect.DeepEqual(observed, want) {
+		t.Fatalf("runtime: %#v, %v", observed, err)
 	}
 }
 
@@ -356,7 +360,7 @@ func TestBackendFakeReplayAndCreate(t *testing.T) {
 	backendTestEnv(t)
 	path := filepath.Join(t.TempDir(), "devices.json")
 	t.Setenv("DEVLEASE_FAKE_FILE", path)
-	fixture := `{"devices":[{"kind":"ios","native_id":"PHONE","booted":true},{"kind":"android","native_id":"Pixel","port":5554}],"busy_ports":[5556]}`
+	fixture := `{"devices":[{"kind":"ios","native_id":"PHONE","booted":true,"fixture_metadata":"keep"},{"kind":"android","native_id":"Pixel","port":5554}],"busy_ports":[5556],"fixture_extension":{"keep":true}}`
 	if err := os.WriteFile(path, []byte(fixture), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -368,18 +372,16 @@ func TestBackendFakeReplayAndCreate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	running, err := runningDevices("android", inventory)
-	want := inventory[0]
-	want.Booted = true
-	if err != nil || !reflect.DeepEqual(running, []Device{want}) {
-		t.Fatalf("running: %#v, %v", running, err)
+	observed, err := observeDevices("android", inventory)
+	if err != nil || !reflect.DeepEqual(observed, map[string]runtimeObservation{"Pixel": power("running", 5554, "")}) {
+		t.Fatalf("runtime: %#v, %v", observed, err)
 	}
 	if err := shutdownDevice(d, nil, time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	running, err = runningDevices("android", inventory)
-	if err != nil || len(running) != 0 {
-		t.Fatalf("shutdown replay: %#v, %v", running, err)
+	observed, err = observeDevices("android", inventory)
+	if err != nil || !reflect.DeepEqual(observed, map[string]runtimeObservation{"Pixel": power("off", 0, "")}) {
+		t.Fatalf("shutdown replay: %#v, %v", observed, err)
 	}
 	if idle := idlePorts(context.Background(), []int{5554, 5556}); !idle[5554] || idle[5556] {
 		t.Fatalf("idle: %#v", idle)
@@ -395,13 +397,17 @@ func TestBackendFakeReplayAndCreate(t *testing.T) {
 		t.Fatal(err)
 	}
 	var data struct {
-		Devices []Row `json:"devices"`
+		Devices   []Row           `json:"devices"`
+		Extension map[string]bool `json:"fixture_extension"`
 	}
 	if err := json.Unmarshal(raw, &data); err != nil {
 		t.Fatal(err)
 	}
 	if len(data.Devices) != 3 || data.Devices[2].S("profile") != "tablet" {
 		t.Fatalf("created: %#v", data.Devices)
+	}
+	if !data.Extension["keep"] || data.Devices[0].S("fixture_metadata") != "keep" {
+		t.Fatalf("creation discarded existing fixture metadata: %#v", data)
 	}
 }
 
@@ -737,22 +743,227 @@ func TestBackendCommandCancellationAndInheritedLock(t *testing.T) {
 	}
 }
 
-func TestBackendAndroidRunningPreservesRepeatedAVDs(t *testing.T) {
+func TestBackendAndroidRepeatedAVDsAreUnknown(t *testing.T) {
 	root := backendTestEnv(t)
 	backendTestTool(t, filepath.Join(root, "sdk", "platform-tools", "adb"), `if [ "$1" = devices ]; then
- printf 'List of devices attached\nemulator-5554\tdevice\nemulator-5556\tdevice\n'
+ printf 'List of devices attached\nemulator-5554\tdevice\nemulator-5556\tdevice\nemulator-5558\tdevice\n'
+elif [ "$2" = emulator-5558 ]; then printf 'Other\nOK\n'
 else printf 'Pixel\nOK\n'
 fi`)
-	inventory := []Device{{Kind: "android", NativeID: "Pixel", Name: "Pixel", Profile: "phone", OS: "35"}}
-	running, err := runningDevices("android", inventory)
+	inventory := []Device{{Kind: "android", NativeID: "Pixel"}, {Kind: "android", NativeID: "Other"}}
+	observed, err := observeDevices("android", inventory)
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, second := inventory[0], inventory[0]
-	first.Port, first.Booted = 5554, true
-	second.Port, second.Booted = 5556, true
-	if !reflect.DeepEqual(running, []Device{first, second}) {
-		t.Fatalf("repeated AVD observations: %#v", running)
+	if observed["Pixel"].State != "unknown" || observed["Pixel"].Error == nil ||
+		!strings.Contains(*observed["Pixel"].Error, "Multiple emulators") {
+		t.Fatalf("duplicate identity is actionable: %#v", observed)
+	}
+	if !reflect.DeepEqual(observed["Other"], power("running", 5558, "")) {
+		t.Fatalf("duplicate obscured a unique AVD: %#v", observed)
+	}
+}
+
+func TestBackendAndroidUncertainRuntimeNeverMeansOff(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		transport string
+		emptyName bool
+	}{
+		{name: "offline", transport: "offline"},
+		{name: "unauthorized", transport: "unauthorized"},
+		{name: "unreachable-console", transport: "device"},
+		{name: "empty-identity", transport: "device", emptyName: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := backendTestEnv(t)
+			t.Setenv("BACKEND_TRANSPORT", test.transport)
+			t.Setenv("BACKEND_EMPTY_NAME", "0")
+			if test.emptyName {
+				t.Setenv("BACKEND_EMPTY_NAME", "1")
+			}
+			backendTestTool(t, filepath.Join(root, "sdk", "platform-tools", "adb"), `if [ "$1" = devices ]; then
+ printf 'List of devices attached\nemulator-5554\t%s\n' "$BACKEND_TRANSPORT"
+elif [ "$BACKEND_EMPTY_NAME" = 1 ]; then printf '\nOK\n'
+else echo 'console unavailable' >&2; exit 1
+fi`)
+			observed, err := observeDevices("android", []Device{{Kind: "android", NativeID: "Pixel"}})
+			if err != nil || !reflect.DeepEqual(observed["Pixel"], power("unknown", 0, "Offline or unidentified emulator")) {
+				t.Fatalf("uncertain transport treated as off: %#v, %v", observed, err)
+			}
+		})
+	}
+}
+
+func TestBackendAndroidRuntimeRejectsBadListing(t *testing.T) {
+	root := backendTestEnv(t)
+	backendTestTool(t, filepath.Join(root, "sdk", "platform-tools", "adb"), `echo 'daemon failed'`)
+	if _, err := observeDevices("android", []Device{{NativeID: "Pixel"}}); err == nil {
+		t.Fatal("bad device listing accepted as proof of power off")
+	}
+}
+
+func TestBackendAndroidRuntimeConfirmedAbsence(t *testing.T) {
+	root := backendTestEnv(t)
+	backendTestTool(t, filepath.Join(root, "sdk", "platform-tools", "adb"), `printf 'List of devices attached\nphysical\tdevice\n'`)
+	observed, err := observeDevices("android", []Device{{NativeID: "Pixel"}})
+	if err != nil || !reflect.DeepEqual(observed, map[string]runtimeObservation{"Pixel": power("off", 0, "")}) {
+		t.Fatalf("confirmed absence: %#v, %v", observed, err)
+	}
+}
+
+func TestBackendFakeRuntimePortsAndAssignment(t *testing.T) {
+	root := backendTestEnv(t)
+	path := filepath.Join(root, "devices.json")
+	t.Setenv("DEVLEASE_FAKE_FILE", path)
+	fixture := `{"devices":[{"kind":"android","native_id":"Pixel","booted":true,"port":5554,"running_port":5566},{"kind":"android","native_id":"Unidentified","booted":true},{"kind":"android","native_id":"Stopped","runtime_state":"unknown"}],"busy_ports":[5554,5566]}`
+	if err := os.WriteFile(path, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inventory, err := listDevices(context.Background(), "android")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed, err := observeDevices("android", inventory)
+	want := map[string]runtimeObservation{
+		"Pixel":        power("running", 5566, ""),
+		"Unidentified": power("unknown", 0, ""),
+		"Stopped":      power("unknown", 0, ""),
+	}
+	if err != nil || !reflect.DeepEqual(observed, want) {
+		t.Fatalf("fixture runtime: %#v, %v", observed, err)
+	}
+	d := Device{Kind: "android", NativeID: "Pixel", Port: 5566}
+	if err := verifyAssignmentContext(context.Background(), d); err != nil {
+		t.Fatalf("own busy port rejected: %v", err)
+	}
+	d.Port = 5554
+	if err := verifyAssignmentContext(context.Background(), d); err == nil {
+		t.Fatal("foreign busy port accepted")
+	}
+	d.Port = 5570
+	if err := bootDeviceContext(context.Background(), d, nil, time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	observed, err = observeDevices("android", inventory)
+	if err != nil || !reflect.DeepEqual(observed["Pixel"], power("running", 5570, "")) {
+		t.Fatalf("boot did not persist actual runtime port: %#v, %v", observed, err)
+	}
+	if err := shutdownDevice(d, nil, time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	observed, err = observeDevices("android", inventory)
+	if err != nil || !reflect.DeepEqual(observed["Pixel"], power("off", 0, "")) {
+		t.Fatalf("shutdown did not override manual boot: %#v, %v", observed, err)
+	}
+}
+
+func TestBackendFakeRuntimeReplayIsScopedAndUsesLatestPort(t *testing.T) {
+	root := backendTestEnv(t)
+	path := filepath.Join(root, "devices.json")
+	t.Setenv("DEVLEASE_FAKE_FILE", path)
+	fixture := `{"devices":[{"kind":"ios","native_id":"Shared"},{"kind":"android","native_id":"Shared","booted":true,"port":5554},{"kind":"android","native_id":"NoPort","booted":true,"port":5558,"running_port":null}]}`
+	if err := os.WriteFile(path, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "devices.runtime"), []byte("[\"android\",\"Shared\",5566]\n[\"ios\",\"Shared\",null]\n[\"android\",\"Shared\",5570]\n[\"android\",\"Removed\",5572]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inventory, err := listDevices(context.Background(), "android")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed, err := observeDevices("android", inventory)
+	want := map[string]runtimeObservation{"Shared": power("running", 5570, ""), "NoPort": power("unknown", 0, "")}
+	if err != nil || !reflect.DeepEqual(observed, want) {
+		t.Fatalf("runtime replay: %#v, %v", observed, err)
+	}
+	d := Device{Kind: "ios", NativeID: "Shared", Port: 5554}
+	if err := bootDeviceContext(context.Background(), d, nil, time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	iosInventory, err := listDevices(context.Background(), "ios")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed, err = observeDevices("ios", iosInventory)
+	if err != nil || !reflect.DeepEqual(observed, map[string]runtimeObservation{"Shared": power("running", 0, "")}) {
+		t.Fatalf("iOS runtime acquired an Android port: %#v, %v", observed, err)
+	}
+	observed, err = observeDevices("android", inventory)
+	if err != nil || !reflect.DeepEqual(observed, want) {
+		t.Fatalf("iOS runtime record replaced Android port: %#v, %v", observed, err)
+	}
+}
+
+func TestBackendFakeRuntimeRejectsMalformedSidecar(t *testing.T) {
+	root := backendTestEnv(t)
+	path := filepath.Join(root, "devices.json")
+	t.Setenv("DEVLEASE_FAKE_FILE", path)
+	if err := os.WriteFile(path, []byte(`{"devices":[{"kind":"android","native_id":"Pixel"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range []string{"not JSON\n", `["android","Pixel"]`, `["android","Pixel","bad-port"]`} {
+		if err := os.WriteFile(filepath.Join(root, "devices.runtime"), []byte(record), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := observeDevices("android", []Device{{NativeID: "Pixel"}}); err == nil {
+			t.Fatalf("malformed runtime sidecar accepted: %s", record)
+		}
+	}
+}
+
+func TestBackendFakeRuntimeErrorsDoNotChangePower(t *testing.T) {
+	root := backendTestEnv(t)
+	path := filepath.Join(root, "devices.json")
+	t.Setenv("DEVLEASE_FAKE_FILE", path)
+	for _, action := range []string{"boot", "shutdown", "runtime"} {
+		t.Run(action, func(t *testing.T) {
+			fixture := `{"devices":[{"kind":"android","native_id":"Pixel","port":5554}],"` + action + `_error":"injected ` + action + ` failure"}`
+			if err := os.WriteFile(path, []byte(fixture), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			d := Device{Kind: "android", NativeID: "Pixel", Port: 5554}
+			var err error
+			switch action {
+			case "boot":
+				err = bootDeviceContext(context.Background(), d, nil, time.Now().Add(time.Second))
+			case "shutdown":
+				err = shutdownDevice(d, nil, time.Now().Add(time.Second))
+			case "runtime":
+				_, err = observeDevices("android", []Device{d})
+			}
+			if err == nil || !strings.Contains(err.Error(), "injected "+action+" failure") {
+				t.Fatalf("fixture failure lost: %v", err)
+			}
+			for _, suffix := range []string{".log", ".runtime"} {
+				if _, err := os.Stat(filepath.Join(root, "devices"+suffix)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("failed operation wrote %s: %v", suffix, err)
+				}
+			}
+		})
+	}
+}
+
+func TestBackendFakeBootCancellationDoesNotChangePower(t *testing.T) {
+	root := backendTestEnv(t)
+	path := filepath.Join(root, "devices.json")
+	t.Setenv("DEVLEASE_FAKE_FILE", path)
+	if err := os.WriteFile(path, []byte(`{"devices":[{"kind":"ios","native_id":"PHONE"}],"operations":{"boot":{"started_file":"started","resume_file":"resume"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	err := bootDeviceContext(ctx, Device{Kind: "ios", NativeID: "PHONE"}, nil, time.Now().Add(time.Second))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("held fake boot did not cancel: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "started")); err != nil {
+		t.Fatalf("operation boundary was not reached: %v", err)
+	}
+	observed, err := observeDevices("ios", []Device{{Kind: "ios", NativeID: "PHONE"}})
+	if err != nil || !reflect.DeepEqual(observed["PHONE"], power("off", 0, "")) {
+		t.Fatalf("canceled boot changed power: %#v, %v", observed, err)
 	}
 }
 
@@ -811,12 +1022,31 @@ func TestBackendIOSInventoryRejectsMissingDeviceData(t *testing.T) {
 	}
 }
 
-func TestBackendIOSUnreportedStateIsNotProofOfBoot(t *testing.T) {
+func TestBackendIOSRuntimePhases(t *testing.T) {
 	root := backendTestEnv(t)
-	backendTestTool(t, filepath.Join(root, "bin", "xcrun"), `echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-2":[{"udid":"PHONE","name":"Phone"}]}}'`)
-	devices, err := listDevices(context.Background(), "ios")
-	if err != nil || len(devices) != 1 || devices[0].Booted || devices[0].NativeID != "PHONE" {
-		t.Fatalf("inventory without explicit state: %#v, %v", devices, err)
+	for _, test := range []struct {
+		phase string
+		state string
+	}{
+		{phase: "Booted", state: "running"},
+		{phase: "Shutdown", state: "off"},
+		{phase: "Booting", state: "unknown"},
+		{phase: "Shutting Down", state: "unknown"},
+		{phase: "Unrecognized future phase", state: "unknown"},
+		{state: "unknown"},
+	} {
+		t.Run(test.phase, func(t *testing.T) {
+			t.Setenv("BACKEND_PHASE", test.phase)
+			backendTestTool(t, filepath.Join(root, "bin", "xcrun"), `printf '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-2":[{"udid":"PHONE","name":"Phone","state":"%s"}]}}\n' "$BACKEND_PHASE"`)
+			devices, err := listDevices(context.Background(), "ios")
+			if err != nil || len(devices) != 1 || devices[0].NativeID != "PHONE" {
+				t.Fatalf("inventory: %#v, %v", devices, err)
+			}
+			observed, err := observeDevices("ios", devices)
+			if err != nil || !reflect.DeepEqual(observed, map[string]runtimeObservation{"PHONE": power(test.state, 0, "")}) {
+				t.Fatalf("phase %q runtime: %#v, %v", test.phase, observed, err)
+			}
+		})
 	}
 }
 

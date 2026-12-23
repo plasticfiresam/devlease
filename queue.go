@@ -180,6 +180,11 @@ func (t *ticket) grant(db *DB, d Device) (*Lease, error) {
 	if err = event(db, int(id), "acquired", Row{"at": at}); err != nil {
 		return nil, err
 	}
+	// A browser may miss an entire lease. Keep the generation even after
+	// history pruning, in the same commit that makes the lease visible.
+	if _, err = db.Exec("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", fmt.Sprintf("last_lease_%d", d.ID), id); err != nil {
+		return nil, err
+	}
 	if _, err = db.Exec("DELETE FROM waiters WHERE id=?", t.id); err != nil {
 		return nil, err
 	}

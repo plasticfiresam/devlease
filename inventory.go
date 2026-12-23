@@ -20,6 +20,7 @@ type Device struct {
 	Kind, NativeID, Name, Profile, OS string
 	Port                              int
 	Booted                            bool
+	RuntimeState                      string
 }
 
 func deviceFromRow(r Row) Device {
@@ -273,14 +274,31 @@ func requests(db *DB) ([]Row, error) {
 func state(db *DB) (Row, error) {
 	out := Row{}
 	err := db.Snapshot(func() error {
-		out["now"] = now()
-		devices, err := db.All(`SELECT d.*,l.id AS lease_id,l.holder,l.pid,l.note,l.acquired_at,l.expires_at,l.released_at,l.end_reason,l.pid_start,l.run_owner,l.cleanup_pending,l.cleanup_shutdown,l.cleanup_error,l.wait_seconds,l.context FROM devices d LEFT JOIN (SELECT device_id,MAX(id) AS lease_id FROM leases WHERE released_at IS NULL OR cleanup_pending=1 GROUP BY device_id) busy ON busy.device_id=d.id LEFT JOIN leases l ON l.id=busy.lease_id WHERE d.present=1 ORDER BY d.kind,d.name`)
+		at := now()
+		out["now"] = at
+		caches := make(map[string]runtimeCache, 2)
+		devices, err := db.All(`SELECT d.*, CAST(last.value AS INTEGER) AS last_lease_id,
+			l.id AS lease_id,l.holder,l.pid,l.note,l.acquired_at,l.expires_at,l.released_at,l.end_reason,
+			l.pid_start,l.run_owner,l.cleanup_pending,l.cleanup_shutdown,l.cleanup_error,l.wait_seconds,l.context
+			FROM devices d LEFT JOIN (SELECT device_id,MAX(id) AS lease_id FROM leases
+			WHERE released_at IS NULL OR cleanup_pending=1 GROUP BY device_id) busy ON busy.device_id=d.id
+			LEFT JOIN leases l ON l.id=busy.lease_id LEFT JOIN settings last ON last.key='last_lease_' || d.id
+			WHERE d.present=1 ORDER BY d.kind,d.name`)
 		if err != nil {
 			return err
 		}
 		for i, d := range devices {
-			item := Row{"serial": serial(deviceFromRow(d)), "lease": nil}
-			for _, k := range []string{"id", "kind", "native_id", "name", "profile", "os", "port", "present"} {
+			device := deviceFromRow(d)
+			cache, ok := caches[device.Kind]
+			if !ok {
+				cache, err = cachedRuntime(db, device.Kind)
+				if err != nil {
+					return err
+				}
+				caches[device.Kind] = cache
+			}
+			item := Row{"serial": serial(device), "lease": nil, "runtime": cache.view(device.Kind, device.NativeID, at)}
+			for _, k := range []string{"id", "kind", "native_id", "name", "profile", "os", "port", "present", "last_lease_id"} {
 				item[k] = d[k]
 				delete(d, k)
 			}

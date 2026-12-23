@@ -36,6 +36,8 @@ Lease iOS simulators and Android emulators.
   release LEASE [--keep-booted]
   renew LEASE --ttl DURATION
   history [--json] [--limit N]
+  apps list --kind KIND --device NATIVE_ID [--json]
+  apps uninstall --kind KIND --device NATIVE_ID APP_ID [--yes]
   request-device --kind KIND --name NAME --profile MODEL --os OS --reason TEXT [--image PACKAGE]
   requests list | approve ID | reject ID
   db stats | prune [--dry-run]

@@ -19,6 +19,9 @@ type cliCommand struct {
 	handler       cliHandler
 	reservation   reservation
 	deviceRequest DeviceRequest
+	appKind       string
+	appDevice     string
+	appOperation  deviceOperation
 	pos           []string
 	id            int
 	asJSON        bool

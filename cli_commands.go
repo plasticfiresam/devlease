@@ -49,6 +49,8 @@ func (c *cliCommand) selectCommand(f *flag.FlagSet, ttlText *string) (cliHandler
 		return c.statusCommand(f), nil
 	case "history":
 		return c.historyCommand(f), nil
+	case "apps":
+		return c.appsCommand(f), nil
 	case "request-device":
 		return c.deviceRequestCommand(f), nil
 	case "requests":
@@ -209,6 +211,63 @@ func (c *cliCommand) validateHistory(string, map[string]bool) error {
 
 func (c cliCommand) executeHistory(db *DB) (int, error) {
 	return 0, showHistory(db, c.limit, c.asJSON)
+}
+
+func (c *cliCommand) appsCommand(f *flag.FlagSet) cliHandler {
+	f.StringVar(&c.appKind, "kind", "", "ios or android (required)")
+	f.StringVar(&c.appDevice, "device", "", "exact native device ID (required)")
+	f.BoolVar(&c.asJSON, "json", false, "print device and apps as JSON (list only)")
+	f.BoolVar(&c.appOperation.Confirm, "yes", false, "confirm uninstall and application data loss")
+	return cliHandler{validate: (*cliCommand).validateApps, execute: cliCommand.executeApps}
+}
+
+func (c *cliCommand) validateApps(_ string, seen map[string]bool) error {
+	if len(c.pos) == 0 || c.pos[0] != "list" && c.pos[0] != "uninstall" {
+		return bad("apps requires list or uninstall")
+	}
+	if c.appKind != "ios" && c.appKind != "android" {
+		return bad("--kind must be ios or android")
+	}
+	if c.appDevice == "" {
+		return bad("kind and exact native ID are required")
+	}
+	if c.pos[0] == "list" {
+		if len(c.pos) != 1 || seen["yes"] {
+			return bad("apps list accepts --kind, --device and --json")
+		}
+		c.appOperation.Action = "apps"
+	} else {
+		if len(c.pos) != 2 || seen["json"] {
+			return bad("apps uninstall requires an application ID and accepts --yes")
+		}
+		c.appOperation.Action = "uninstall"
+		c.appOperation.AppID = c.pos[1]
+	}
+	return nil
+}
+
+func (c cliCommand) executeApps(db *DB) (int, error) {
+	id, err := exactDevice(db, c.appKind, c.appDevice)
+	if err != nil {
+		return 0, err
+	}
+	result, err := operateDevice(db, id, c.appOperation)
+	if err != nil {
+		return 0, err
+	}
+	if c.asJSON || c.appOperation.Action == "uninstall" {
+		return 0, emit(result)
+	}
+	for _, app := range result["apps"].([]installedApp) {
+		name := ""
+		if app.Name != nil {
+			name = *app.Name
+		}
+		if _, err := fmt.Fprintf(os.Stdout, "%-8s %s  %s\n", app.Type, app.ID, name); err != nil {
+			return 0, err
+		}
+	}
+	return 0, nil
 }
 
 func (c *cliCommand) deviceRequestCommand(f *flag.FlagSet) cliHandler {

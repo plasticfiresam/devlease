@@ -24,7 +24,7 @@ type backendIOSDevice struct {
 }
 
 func backendListIOS(ctx context.Context) ([]Device, error) {
-	out, _, err := backendRun(ctx, []string{"xcrun", "simctl", "list", "devices", "available", "-j"}, time.Now().Add(120*time.Second), "", nil, nil)
+	out, _, err := backendRun(ctx, []string{"xcrun", "simctl", "list", "devices", "available", "-j"}, time.Now().Add(10*time.Second), "", nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errSDKUnavailable, err)
 	}
@@ -69,7 +69,11 @@ func backendListIOS(ctx context.Context) ([]Device, error) {
 			if strings.HasPrefix(device.Name, "iPad") {
 				profile = "tablet"
 			}
-			found = append(found, Device{Kind: "ios", NativeID: device.UDID, Name: device.Name, Booted: device.State == "Booted", Profile: profile, OS: version[1] + "." + version[2]})
+			state := "unknown"
+			if device.State == "Shutdown" {
+				state = "off"
+			}
+			found = append(found, Device{Kind: "ios", NativeID: device.UDID, Name: device.Name, Booted: device.State == "Booted", RuntimeState: state, Profile: profile, OS: version[1] + "." + version[2]})
 		}
 	}
 	if _, err := decoder.Token(); err != nil {

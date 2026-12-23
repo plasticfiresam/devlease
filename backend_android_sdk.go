@@ -20,10 +20,10 @@ import (
 )
 
 var (
-	backendAndroidImage    = regexp.MustCompile(`(?m)^[ \t]*image\.sysdir\.1\s*=\s*system-images/android-([\w.]+)/`)
-	backendAndroidTablet   = regexp.MustCompile(`(?i)tablet|pad|pixel_c`)
-	backendAndroidOnline   = regexp.MustCompile(`(?m)^emulator-([0-9]+)[ \t]+device\b`)
-	backendAndroidOccupied = regexp.MustCompile(`(?m)^emulator-(\d+)\s`)
+	backendAndroidImage     = regexp.MustCompile(`(?m)^[ \t]*image\.sysdir\.1\s*=\s*system-images/android-([\w.]+)/`)
+	backendAndroidTablet    = regexp.MustCompile(`(?i)tablet|pad|pixel_c`)
+	backendAndroidTransport = regexp.MustCompile(`(?m)^emulator-([0-9]+)[ \t]+(\S+)`)
+	backendAndroidOccupied  = regexp.MustCompile(`(?m)^emulator-(\d+)\s`)
 )
 
 func backendListAndroid() ([]Device, error) {
@@ -71,10 +71,10 @@ func backendListAndroid() ([]Device, error) {
 	return found, nil
 }
 
-func backendRunningAndroid(inventory []Device) ([]Device, error) {
-	running := make([]Device, 0)
+func backendObserveAndroid(inventory []Device) (map[string]runtimeObservation, error) {
+	observed := make(map[string]runtimeObservation, len(inventory))
 	if len(inventory) == 0 {
-		return running, nil
+		return observed, nil
 	}
 	adb, err := sdkTool("platform-tools", "adb")
 	if err != nil {
@@ -84,30 +84,54 @@ func backendRunningAndroid(inventory []Device) ([]Device, error) {
 	if err != nil {
 		return nil, err
 	}
-	devices := make(map[string]Device, len(inventory))
-	for _, device := range inventory {
-		devices[device.NativeID] = device
+	if !strings.HasPrefix(listing, "List of devices attached") {
+		return nil, fmt.Errorf("invalid adb device inventory")
 	}
-	for _, match := range backendAndroidOnline.FindAllStringSubmatch(listing, -1) {
+	// Bound the entire identity scan as well as each console command.
+	deadline := time.Now().Add(10 * time.Second)
+	ports := make(map[string]int)
+	duplicates := make(map[string]bool)
+	uncertain := false
+	for _, match := range backendAndroidTransport.FindAllStringSubmatch(listing, -1) {
+		if match[2] != "device" {
+			uncertain = true
+			continue
+		}
 		port, err := strconv.Atoi(match[1])
 		if err != nil {
 			return nil, fmt.Errorf("invalid emulator port %s: %w", match[1], err)
 		}
-		name, _, err := backendAVDName(context.Background(), adb, "emulator-"+match[1], time.Now().Add(3*time.Second), nil, nil)
+		if !time.Now().Before(deadline) {
+			uncertain = true
+			break
+		}
+		name, _, err := backendAVDName(context.Background(), adb, "emulator-"+match[1], backendMinTime(deadline, time.Now().Add(3*time.Second)), nil, nil)
 		if err != nil {
-			// Diagnostics are best effort; one unavailable console must not hide
-			// the other successfully identified emulator instances.
+			// A failed console does not hide positive evidence for other AVDs,
+			// but absence can no longer prove that any unmatched AVD is off.
 			_, _ = fmt.Fprintf(os.Stderr, "devlease: cannot identify emulator-%s: %v\n", match[1], err)
+			uncertain = true
 			continue
 		}
-		device, ok := devices[name]
-		if !ok {
-			device = Device{NativeID: name, Name: name}
+		if _, exists := ports[name]; exists {
+			duplicates[name] = true
 		}
-		device.Kind, device.Port, device.Booted = "android", port, true
-		running = append(running, device)
+		ports[name] = port
 	}
-	return running, nil
+	for _, device := range inventory {
+		port, running := ports[device.NativeID]
+		switch {
+		case duplicates[device.NativeID]:
+			observed[device.NativeID] = power("unknown", port, "Multiple emulators have this AVD identity")
+		case running:
+			observed[device.NativeID] = power("running", port, "")
+		case uncertain:
+			observed[device.NativeID] = power("unknown", 0, "Offline or unidentified emulator")
+		default:
+			observed[device.NativeID] = power("off", 0, "")
+		}
+	}
+	return observed, nil
 }
 
 // idlePorts fails closed when the SDK cannot confirm a port is unused.

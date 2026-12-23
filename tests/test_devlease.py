@@ -184,6 +184,27 @@ class DeviceControls(Base):
         self.assertEqual(self.cli("release", str(lease["lease"]), "--keep-booted").returncode, 0)
         self.assertEqual(generations(), {**before, "UDID-PHONE": lease["lease"]})
 
+    def test_acquisition_during_discovery_prevents_the_app_command(self):
+        self.real_backend()
+        self.env["TEST_BINARY"] = str(BINARY)
+        self.stub("xcrun", """
+import json, os, subprocess, sys
+from pathlib import Path
+assert sys.argv[1:3] == ["simctl", "list"], sys.argv
+lease = subprocess.check_output([os.environ["TEST_BINARY"], "acquire", "--kind", "ios",
+                                 "--device", "UDID-PHONE", "--ttl", "5m"], timeout=3)
+Path(os.environ["TMPDIR"], "winner.json").write_bytes(lease)
+print(json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+    {"udid": "UDID-PHONE", "name": "Phone", "state": "Booted"}]}}))
+""", python=True)
+        result = self.cli("apps", "list", "--kind", "ios", "--device", "UDID-PHONE", timeout=5)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("leased", result.stderr)
+        winner = json.loads((self.dir / "winner.json").read_text())
+        devices = json.loads(self.cli("status", "--json").stdout)["devices"]
+        phone = next(d for d in devices if d["native_id"] == "UDID-PHONE")
+        self.assertEqual(phone["lease"]["id"], winner["lease"])
+
     def test_first_state_read_on_a_new_registry_does_not_compete_with_a_writer(self):
         self.fake.write_text('{"devices":[]}')
         with socket.socket() as sock:

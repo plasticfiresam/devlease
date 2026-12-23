@@ -69,6 +69,101 @@ func webRequest(handler http.Handler, method, path, host, header, body string) *
 	return response
 }
 
+func TestWebPostJSONFormatAndSizeBoundaries(t *testing.T) {
+	handler := isolatedWebHandler(t)
+	for _, tc := range []struct {
+		name, body, message string
+		status              int
+		unknownLength       bool
+	}{
+		{"empty", "", "not found", 404, false},
+		{"object", `{}`, "not found", 404, false},
+		{"maximum", `{}` + strings.Repeat(" ", 16382), "not found", 404, false},
+		{"maximum streamed", `{}` + strings.Repeat(" ", 16382), "not found", 404, true},
+		{"oversize", `{}` + strings.Repeat(" ", 16383), "invalid request size", 400, false},
+		{"oversize streamed", `{}` + strings.Repeat(" ", 16383), "invalid request size", 400, true},
+		{"oversize malformed", strings.Repeat("{", 16385), "invalid request size", 400, false},
+		{"null", `null`, "expected a JSON object", 400, false},
+		{"array", `[]`, "expected a JSON object", 400, false},
+		{"boolean", `true`, "expected a JSON object", 400, false},
+		{"number", `1`, "expected a JSON object", 400, false},
+		{"string", `"text"`, "expected a JSON object", 400, false},
+		{"whitespace", " ", "invalid JSON request", 400, false},
+		{"malformed", `{`, "invalid JSON request", 400, false},
+		{"trailing object", `{} {}`, "invalid JSON request", 400, false},
+		{"trailing scalar", `{} true`, "invalid JSON request", 400, false},
+		{"invalid encoding", "{\"text\":\"\xff\"}", "invalid JSON request", 400, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest("POST", "http://localhost:7788/api/not-found", strings.NewReader(tc.body))
+			request.Header.Set("X-Devlease", "1")
+			if tc.unknownLength {
+				request.ContentLength = -1
+			}
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			var body Row
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if response.Code != tc.status || body.S("error") != tc.message {
+				t.Fatalf("POST = %d %s, want %d %q", response.Code, response.Body.String(), tc.status, tc.message)
+			}
+		})
+	}
+}
+
+func TestWebUninstallRequiresIntegerGenerationAndTypedConfirmation(t *testing.T) {
+	handler := isolatedWebHandler(t)
+	const refresh = "Refresh apps before confirming removal."
+	const confirm = "uninstall deletes application data; explicit confirmation is required"
+	for _, tc := range []struct {
+		name, body, message string
+		status              int
+	}{
+		{"missing generation", `{"confirm":true,"app_id":"com.demo.app"}`, refresh, 400},
+		{"null generation", `{"generation":null,"confirm":true}`, refresh, 400},
+		{"boolean generation", `{"generation":true,"confirm":true}`, refresh, 400},
+		{"string generation", `{"generation":"0","confirm":true}`, refresh, 400},
+		{"decimal generation", `{"generation":0.0,"confirm":true}`, refresh, 400},
+		{"exponent generation", `{"generation":0e0,"confirm":true}`, refresh, 400},
+		{"array generation", `{"generation":[],"confirm":true}`, refresh, 400},
+		{"object generation", `{"generation":{},"confirm":true}`, refresh, 400},
+		{"missing confirmation", `{"generation":0}`, confirm, 400},
+		{"null confirmation", `{"generation":0,"confirm":null}`, confirm, 400},
+		{"false confirmation", `{"generation":0,"confirm":false}`, confirm, 400},
+		{"string confirmation", `{"generation":0,"confirm":"true"}`, confirm, 400},
+		{"number confirmation", `{"generation":0,"confirm":1}`, confirm, 400},
+		{"array confirmation", `{"generation":0,"confirm":[true]}`, confirm, 400},
+		{"object confirmation", `{"generation":0,"confirm":{}}`, confirm, 400},
+		{"missing app id", `{"generation":0,"confirm":true}`, "malformed application ID", 500},
+		{"null app id", `{"generation":0,"confirm":true,"app_id":null}`, "malformed application ID", 500},
+		{"number app id", `{"generation":0,"confirm":true,"app_id":1}`, "malformed application ID", 500},
+		{"array app id", `{"generation":0,"confirm":true,"app_id":["com.demo.app"]}`, "malformed application ID", 500},
+		{"object app id", `{"generation":0,"confirm":true,"app_id":{"id":"com.demo.app"}}`, "malformed application ID", 500},
+		{"valid integer", `{"generation":0,"confirm":true,"app_id":"com.demo.app"}`, "device is no longer installed", 400},
+		{"large exact integer", `{"generation":9007199254740993,"confirm":true,"app_id":"com.demo.app"}`, "device is no longer installed", 400},
+		{"negative integer", `{"generation":-1,"confirm":true,"app_id":"com.demo.app"}`, "device is no longer installed", 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := webRequest(handler, "POST", "/api/devices/999/uninstall", "localhost:7788", "1", tc.body)
+			var body Row
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if response.Code != tc.status || body.S("error") != tc.message {
+				t.Fatalf("uninstall = %d %s, want %d %q", response.Code, response.Body.String(), tc.status, tc.message)
+			}
+		})
+	}
+	for _, action := range []string{"start", "shutdown", "apps"} {
+		response := webRequest(handler, "POST", "/api/devices/999/"+action, "localhost:7788", "1", `{"generation":true}`)
+		if response.Code != 400 || !strings.Contains(response.Body.String(), "device is no longer installed") {
+			t.Fatalf("%s unexpectedly checks generation: %d %s", action, response.Code, response.Body.String())
+		}
+	}
+}
+
 func TestWebRejectsForeignHostsAndMissingCustomHeader(t *testing.T) {
 	handler := isolatedWebHandler(t)
 	for _, test := range []struct {
@@ -344,8 +439,8 @@ func TestWebDiscoveryShutsDownOnlyBootedUnleasedDevicesAfterOneHour(t *testing.T
 		{"kind": "ios", "native_id": "PHONE", "name": "Phone", "profile": "phone", "os": "18", "booted": true},
 		{"kind": "ios", "native_id": "PAD", "name": "Pad", "profile": "tablet", "os": "18", "booted": true},
 		{"kind": "ios", "native_id": "OLD", "name": "Old", "profile": "phone", "os": "17", "booted": false},
-		{"kind": "android", "native_id": "Pixel", "name": "Pixel", "profile": "phone", "os": "35", "booted": true},
-		{"kind": "android", "native_id": "Tablet", "name": "Tablet", "profile": "tablet", "os": "35", "booted": true},
+		{"kind": "android", "native_id": "Pixel", "name": "Pixel", "profile": "phone", "os": "35", "booted": true, "running_port": 5554},
+		{"kind": "android", "native_id": "Tablet", "name": "Tablet", "profile": "tablet", "os": "35", "booted": true, "running_port": 5556},
 		{"kind": "android", "native_id": "Cold", "name": "Cold", "profile": "phone", "os": "34", "booted": false},
 	}
 	data, err := json.Marshal(Row{"devices": devices})
@@ -396,7 +491,7 @@ func TestWebDiscoveryShutsDownOnlyBootedUnleasedDevicesAfterOneHour(t *testing.T
 	waits := 0
 	worker.wait = func(_ context.Context, delay time.Duration) bool {
 		waits++
-		if delay <= 0 || delay > time.Minute {
+		if delay <= 0 || delay > 30*time.Second {
 			t.Fatalf("unexpected discovery delay: %s", delay)
 		}
 		if clock.Sub(start) <= time.Hour {
@@ -406,10 +501,10 @@ func TestWebDiscoveryShutsDownOnlyBootedUnleasedDevicesAfterOneHour(t *testing.T
 		} else {
 			return false
 		}
-		if waits > 62 {
+		if waits > 123 {
 			t.Fatal("discovery worker did not advance")
 		}
-		clock = clock.Add(time.Minute)
+		clock = clock.Add(delay)
 		return true
 	}
 	// The production discovery loop runs without an HTTP listener or request.
@@ -434,6 +529,25 @@ func TestWebDiscoveryShutsDownOnlyBootedUnleasedDevicesAfterOneHour(t *testing.T
 	if len(leases) != 2 || leases[0]["released_at"] != nil || leases[1]["released_at"] != nil {
 		t.Fatalf("discovery altered active leases: %v", leases)
 	}
+}
+
+func TestWebDiscoveryRetriesFailedScansAfterThirtySeconds(t *testing.T) {
+	serviceTestHome(t)
+	t.Setenv("DEVLEASE_DIR", filepath.Join(t.TempDir(), "state"))
+	fixture := filepath.Join(t.TempDir(), "devices.json")
+	if err := os.WriteFile(fixture, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEVLEASE_FAKE_FILE", fixture)
+	worker := newWebRegistryDiscovery()
+	worker.clock = func() time.Time { return time.Unix(100, 0) }
+	worker.wait = func(_ context.Context, delay time.Duration) bool {
+		if delay != 30*time.Second {
+			t.Fatalf("failed scan retry = %s, want 30s", delay)
+		}
+		return false
+	}
+	worker.run(context.Background())
 }
 
 func TestWebMetricsRemainSharedAcrossActualRequests(t *testing.T) {

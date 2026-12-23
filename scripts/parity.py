@@ -28,7 +28,7 @@ from parity_resources import compare_resources
 
 TABLES = ("devices", "leases", "lease_events", "lease_runs", "waiters", "requests", "settings")
 TIMESTAMPS = {"now", "at", "acquired_at", "expires_at", "released_at", "created_at", "decided_at",
-              "started_at", "finished_at", "since", "cleanup_retry_at"}
+              "started_at", "finished_at", "since", "cleanup_retry_at", "checked_at"}
 DURATIONS = {"wait_seconds", "runtime_seconds", "lease_seconds"}
 PIDS = {"pid", "owner_pid"}
 
@@ -204,10 +204,11 @@ class Server:
         self.port = port
         self.process = process
 
-    def request(self, method, path, headers, status, raw=False):
+    def request(self, method, path, headers, status, raw=False, payload=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         try:
-            connection.request(method, path, body=b"{}" if method == "POST" else None, headers=headers)
+            data = json.dumps(payload if payload is not None else {}).encode() if method == "POST" else None
+            connection.request(method, path, body=data, headers=headers)
             response = connection.getresponse()
             body = response.read()
             require(response.status, status, f"HTTP {method} {path}: {body!r}")
@@ -235,7 +236,7 @@ def compare(label, baseline, candidate):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", required=True, type=Path, help="Python c78aeb8 checkout containing src/devlease")
+    parser.add_argument("--baseline", required=True, type=Path, help="Python 6cc9d40 checkout containing src/devlease")
     parser.add_argument("--binary", type=Path, default=Path(__file__).resolve().parents[1] / "devlease",
                         help="Go executable (default: absolute project-root devlease)")
     parser.add_argument("--samples", type=int, default=7, help="paired hook samples (minimum 3)")

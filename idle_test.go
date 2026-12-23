@@ -50,8 +50,12 @@ func idleTestDB(t *testing.T, android bool) (*DB, *idleMonitor, *time.Time, func
 		}
 		return devices, nil
 	}
-	monitor.running = func(string, []Device) ([]Device, error) {
-		return []Device{{Kind: kind, NativeID: inventory[0].S("native_id"), Booted: true}}, nil
+	monitor.observe = func(string, []Device) (map[string]runtimeObservation, error) {
+		port := 0
+		if android {
+			port = 5554
+		}
+		return map[string]runtimeObservation{inventory[0].S("native_id"): power("running", port, "")}, nil
 	}
 	stopped := 0
 	monitor.stop = func(d Device, locks []*os.File, _ time.Time) error {
@@ -131,12 +135,19 @@ func TestIdlePolicyDisabledInvalidAndRunningGapResetObservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	*clock = clock.Add(4000 * time.Second)
+	historyTestExec(t, db, "DELETE FROM settings WHERE key='runtime_ios'")
 	idleScan(t, m, db, "ios")
+	if got := controlState(t, db, "PHONE"); got.S("state") != "running" {
+		t.Fatalf("disabled idle policy prevented discovery: %v", got)
+	}
 	if err := os.WriteFile(config, []byte("idle_shutdown_minutes: true\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.scan(db, "ios"); err == nil {
 		t.Fatal("invalid policy allowed")
+	}
+	if got := controlState(t, db, "PHONE"); got.S("state") != "running" {
+		t.Fatalf("invalid idle policy invalidated runtime: %v", got)
 	}
 	if err := os.Remove(config); err != nil {
 		t.Fatal(err)
@@ -148,11 +159,11 @@ func TestIdlePolicyDisabledInvalidAndRunningGapResetObservation(t *testing.T) {
 	if stopped() != 0 {
 		t.Fatal("disabled policy time counted")
 	}
-	m.running = func(string, []Device) ([]Device, error) { return nil, nil }
+	m.observe = func(string, []Device) (map[string]runtimeObservation, error) { return nil, nil }
 	*clock = clock.Add(time.Second)
 	idleScan(t, m, db, "ios")
-	m.running = func(string, []Device) ([]Device, error) {
-		return []Device{{Kind: "ios", NativeID: "PHONE", Booted: true}}, nil
+	m.observe = func(string, []Device) (map[string]runtimeObservation, error) {
+		return map[string]runtimeObservation{"PHONE": power("running", 0, "")}, nil
 	}
 	*clock = clock.Add(time.Second)
 	idleScan(t, m, db, "ios")
@@ -210,7 +221,9 @@ func TestIdleKindsKeepIndependentObservationTimers(t *testing.T) {
 		"android": {{Kind: "android", NativeID: "Pixel", Name: "Pixel", Profile: "phone", OS: "35", Booted: true}},
 	}
 	m.list = func(_ context.Context, kind string) ([]Device, error) { return inventory[kind], nil }
-	m.running = func(_ string, devices []Device) ([]Device, error) { return devices, nil }
+	m.observe = func(_ string, devices []Device) (map[string]runtimeObservation, error) {
+		return map[string]runtimeObservation{devices[0].NativeID: power("running", devices[0].Port, "")}, nil
+	}
 	var stopped []string
 	m.stop = func(d Device, _ []*os.File, _ time.Time) error {
 		stopped = append(stopped, d.Kind)
@@ -232,15 +245,11 @@ func TestIdleKindsKeepIndependentObservationTimers(t *testing.T) {
 	}
 }
 
-func TestIdleRepeatedAVDsKeepIndependentPortTimers(t *testing.T) {
+func TestIdleAmbiguousAVDResetsObservation(t *testing.T) {
 	db, m, clock, _ := idleTestDB(t, true)
-	ports := []int{6000}
-	m.running = func(string, []Device) ([]Device, error) {
-		var devices []Device
-		for _, port := range ports {
-			devices = append(devices, Device{Kind: "android", NativeID: "Pixel", Port: port, Booted: true})
-		}
-		return devices, nil
+	pixel := power("running", 6000, "")
+	m.observe = func(string, []Device) (map[string]runtimeObservation, error) {
+		return map[string]runtimeObservation{"Pixel": pixel}, nil
 	}
 	var stopped []int
 	m.stop = func(d Device, _ []*os.File, _ time.Time) error {
@@ -249,24 +258,25 @@ func TestIdleRepeatedAVDsKeepIndependentPortTimers(t *testing.T) {
 	}
 	idleScan(t, m, db, "android")
 	*clock = clock.Add(30 * time.Minute)
-	ports = []int{6000, 6002}
+	pixel = power("unknown", 0, "Multiple emulators have this AVD identity")
 	idleScan(t, m, db, "android")
-	*clock = clock.Add(30*time.Minute + time.Second)
+	*clock = clock.Add(time.Hour)
 	idleScan(t, m, db, "android")
-	if len(stopped) != 1 || stopped[0] != 6000 {
-		t.Fatalf("repeated AVD timers collapsed: %v", stopped)
+	pixel = power("running", 6002, "")
+	idleScan(t, m, db, "android")
+	if len(stopped) != 0 {
+		t.Fatalf("ambiguous device treated as idle: %v", stopped)
 	}
-	ports = []int{6002}
-	*clock = clock.Add(30 * time.Minute)
+	*clock = clock.Add(3601 * time.Second)
 	idleScan(t, m, db, "android")
-	if len(stopped) != 2 || stopped[1] != 6002 {
-		t.Fatalf("second AVD timer lost: %v", stopped)
+	if len(stopped) != 1 || stopped[0] != 6002 {
+		t.Fatalf("wrong AVD after identity resolved: %v", stopped)
 	}
 }
 
 func TestIdleManualAndroidPortLocksBothIDsAndRejectsLateLease(t *testing.T) {
 	db, m, clock, _ := idleTestDB(t, true)
-	m.running = func(string, []Device) ([]Device, error) { return nil, nil }
+	m.observe = func(string, []Device) (map[string]runtimeObservation, error) { return nil, nil }
 	idleScan(t, m, db, "android")
 	pixel, err := db.One("SELECT * FROM devices WHERE native_id='Pixel'")
 	if err != nil {
@@ -277,8 +287,8 @@ func TestIdleManualAndroidPortLocksBothIDsAndRejectsLateLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	observedPort := other.I("port")
-	m.running = func(string, []Device) ([]Device, error) {
-		return []Device{{Kind: "android", NativeID: "Pixel", Port: observedPort, Booted: true}}, nil
+	m.observe = func(string, []Device) (map[string]runtimeObservation, error) {
+		return map[string]runtimeObservation{"Pixel": power("running", observedPort, "")}, nil
 	}
 	calls := 0
 	m.stop = func(d Device, locks []*os.File, _ time.Time) error {

@@ -394,7 +394,7 @@ def shutdown_all(con, ended=None, *, source, timeout=30, spec=None, force=False)
             try:
                 backends.stop_owned(lease["device_id"], deadline)
                 if lease["cleanup_shutdown"]:
-                    backends.get(lease["kind"]).shutdown(lease, lock_fd=lock_fd,
+                    backends.get(lease["kind"]).shutdown(lease, lock_fds=(lock_fd,),
                                                         timeout=max(.001, deadline - time.monotonic()))
             except Exception as e:
                 error = str(e) or type(e).__name__

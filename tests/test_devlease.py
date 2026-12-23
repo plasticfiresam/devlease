@@ -719,8 +719,8 @@ serve(0)
             f"with open({str(self.fake.with_suffix('.log'))!r},'a') as log: log.write('shutdown UDID-PAD\\n')\n"
         )
         code = ("import subprocess,sys;from devlease import backends;from devlease.cli import main\n"
-                "def shutdown(self, device, *, lock_fd=None, **kw):\n"
-                f" p=subprocess.Popen([sys.executable,'-c',{backend_code!r}],pass_fds=(lock_fd,))\n"
+                "def shutdown(self, device, *, lock_fds=(), **kw):\n"
+                f" p=subprocess.Popen([sys.executable,'-c',{backend_code!r}],pass_fds=lock_fds)\n"
                 " p.wait()\nbackends.Fake.shutdown=shutdown\nraise SystemExit(main(sys.argv[1:]))")
         cleaner = subprocess.Popen([sys.executable, "-c", code, "release", str(lease["lease"])], env=self.env,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -2055,6 +2055,8 @@ class IdleShutdown(Base):
         with pool.device_lock(devices["UDID-PHONE"]):
             self.scan(4000)
         self.assertEqual(self.log(), [])
+        self.scan(4060)
+        self.assertEqual(self.log(), ["shutdown UDID-PHONE"])
 
     def test_simctl_boot_state_resets_idle_timer(self):
         del os.environ["DEVLEASE_FAKE_FILE"]
@@ -2074,6 +2076,39 @@ class IdleShutdown(Base):
             self.assertEqual(stopped, [])
             self.scan(7301)
             self.assertEqual(stopped, ["PHONE"])
+
+    def test_delayed_android_kill_blocks_reassignment_of_both_avd_and_port(self):
+        from devlease import pool
+        pixel = DEVICES["devices"][-1]
+        self.fake.write_text(json.dumps({"devices": [pixel, dict(pixel, native_id="Other", name="Other")]}))
+        pool.sync(self.con, "android")
+        devices = pool.state(self.con)["devices"]
+        port = next(d["port"] for d in devices if d["native_id"] == "Other")
+        del os.environ["DEVLEASE_FAKE_FILE"]
+        avds = Path(self.env["ANDROID_AVD_HOME"])
+        avds.mkdir()
+        for d in devices:
+            (avds / (d["native_id"] + ".ini")).touch()
+        def adb(cmd, **kwargs):
+            if cmd[1] == "devices":
+                output = f"List of devices attached\nemulator-{port}\tdevice\n"
+            elif cmd[3:] == ["emu", "avd", "name"]:
+                output = pixel["native_id"] + "\nOK\n"
+            else:
+                self.assertEqual(cmd[3:], ["emu", "kill"])
+                # Keep the actual inherited locks alive after the sender exits.
+                child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                         stdin=subprocess.PIPE, pass_fds=kwargs["pass_fds"])
+                self.addCleanup(child.communicate, timeout=3)
+                raise subprocess.TimeoutExpired(cmd, 30)
+            return subprocess.CompletedProcess(cmd, 0, output, "")
+
+        with patch("subprocess.run", side_effect=adb):
+            self.scan(0, "android")
+            self.scan(3601, "android")
+        for device in devices:
+            with pool.device_lock(device["id"]) as fd:
+                self.assertIsNone(fd, device["native_id"])
 
     def test_manual_android_port_rechecks_avd_before_kill_and_ignores_non_emulators(self):
         del os.environ["DEVLEASE_FAKE_FILE"]

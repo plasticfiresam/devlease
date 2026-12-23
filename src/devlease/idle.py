@@ -82,14 +82,14 @@ class Monitor:
             since = now if device["id"] in changed else previous.get(key, now)
             if now - since > timeout:
                 try:
-                    self._shutdown(con, backend, device, port)
-                    continue
+                    if self._shutdown(con, backend, device, port):
+                        continue
                 except (backends.BackendError, OSError) as e:
                     print(f"devlease: idle shutdown failed for {name}: {e}", file=sys.stderr)
             self.since[key] = since
         return due
 
-    def _shutdown(self, con, backend, device, port):
+    def _shutdown(self, con, backend, device, port) -> bool:
         """Revalidate ownership immediately before stopping the observed instance.
 
         An acquire may drop its device lock just before COMMIT. Take the SQLite
@@ -99,8 +99,10 @@ class Monitor:
         attempt if either device is busy or its lock cannot be taken immediately.
 
         Release the writer lock before calling the backend. Keep the device
-        locks through shutdown and pass the target lock to backend children
-        so a delayed command cannot race reassignment after a service crash.
+        locks through shutdown and pass all of them to backend children so
+        a delayed command cannot race reassignment after a service crash.
+        Return True only after shutdown. On a skipped attempt, keep the timer
+        until the next scan can distinguish lock contention from a new lease.
         """
         with ExitStack() as locks:
             with tx(con):
@@ -108,9 +110,10 @@ class Monitor:
                     "SELECT id FROM devices WHERE (id=? AND present=1) OR (kind='android' AND port=? AND id!=?)",
                     (device["id"], port, device["id"]))}
                 if device["id"] not in ids or ids & (_busy(con) | _leased_since(con, self.last_lease)):
-                    return
-                fds = {i: locks.enter_context(pool.device_lock(i)) for i in ids}
-                if None in fds.values() or any(backends.owned_busy(i) for i in ids):
-                    return
-            backend.shutdown({"native_id": device["native_id"], "port": port}, lock_fd=fds[device["id"]])
+                    return False
+                fds = tuple(locks.enter_context(pool.device_lock(i)) for i in ids)
+                if None in fds or any(backends.owned_busy(i) for i in ids):
+                    return False
+            backend.shutdown({"native_id": device["native_id"], "port": port}, lock_fds=fds)
             print(f"devlease: shut down idle {backend.kind} device {device['native_id']}", flush=True)
+            return True

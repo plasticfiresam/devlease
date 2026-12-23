@@ -157,20 +157,27 @@ devlease config limit_ios 3
 ```sh
 golangci-lint fmt
 golangci-lint run
-go test -race -coverprofile=/tmp/devlease-coverage.out ./...
+go test -race ./...
 go build -o devlease .
 python3 -m unittest discover -s tests -v
 ```
 
 Используйте `golangci-lint` v2.16.0, как в CI. Он запускает gofumpt и goimports, проверяет
 обработку ошибок, сложность функций и комментарии Go Doc. Python 3.11+ нужен только для тестов.
-Чтобы сравнить CLI, HTTP, совместимость реестра и расход ресурсов с последней Python-версией:
+Для полного прогона с проверкой паритета и покрытия выполните:
 
 ```sh
 baseline=$(mktemp -d)
 git archive 6cc9d406bec3004431a9f397b32b9e5226e051d8 src/devlease | tar -xf - -C "$baseline"
-python3 scripts/parity.py --baseline "$baseline"
+python3 scripts/check_coverage.py --baseline "$baseline" --output "$baseline/coverage.out"
+go tool cover -func="$baseline/coverage.out"
 ```
+
+CI требует не менее 90% покрытия операторов Go на каждой ОС. В общий профиль входят
+Go-тесты с `-race`, интеграционные тесты и сравнение с Python. На Linux CI добавляет
+`--browser` для тестов Chrome (локально сначала установите зависимости `web/`).
+Ресурсы сравниваются на обычном бинарнике без счётчиков. Для отдельной проверки
+паритета используйте `python3 scripts/parity.py --baseline "$baseline"`.
 
 После изменения готовой страницы пересоберите бинарник.
 

@@ -24,6 +24,8 @@ class Compatibility(unittest.TestCase):
                                                         profile='phone', os='27.0')]}))
         self.env = dict(HOME=tmp.name, PATH=os.defpath, DEVLEASE_DIR=tmp.name,
                         DEVLEASE_FAKE_FILE=str(devices), DEVLEASE_HOLDER='fixture')
+        if directory := os.getenv('GOCOVERDIR'):
+            self.env['GOCOVERDIR'] = directory
         self.db = folder / 'devlease.db'
 
     def cli(self, *args):

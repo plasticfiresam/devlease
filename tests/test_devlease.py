@@ -3,6 +3,7 @@ import contextlib
 import fcntl
 import json
 import os
+import plistlib
 import re
 import select
 import shlex
@@ -51,6 +52,8 @@ class Base(unittest.TestCase):
                     "ANDROID_AVD_HOME": str(self.dir / "avds"),
                     "DEVLEASE_DIR": str(self.dir / "state"), "DEVLEASE_FAKE_FILE": str(self.fake),
                     "DEVLEASE_HOLDER": "test"}
+        if directory := os.getenv("GOCOVERDIR"):
+            self.env["GOCOVERDIR"] = directory
 
     def cli(self, *args, **kw):
         kw.setdefault("cwd", ROOT)
@@ -96,6 +99,130 @@ class Base(unittest.TestCase):
     def log(self):
         p = self.fake.with_suffix(".log")
         return p.read_text().splitlines() if p.exists() else []
+
+
+class CommandContracts(Base):
+    def test_usage_errors_do_not_open_the_registry(self):
+        for args in ((), ("typo",), ("hook", "pretoo"), ("service", "restart"),
+                     ("requests",), ("requests", "list", "1"), ("requests", "delete", "1"),
+                     ("renew", "0", "--ttl", "5m"), ("acquire", "--kind", "other", "--ttl", "5m"),
+                     ("request-device", "--kind", "other"), ("config", "port", "1", "2"),
+                     ("status", "extra"), ("db", "stats", "--dry-run")):
+            with self.subTest(args=args):
+                result = self.cli(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertTrue(result.stderr.startswith("devlease: "))
+                self.assertEqual(result.stdout, "")
+        help_text = self.cli("--help")
+        self.assertEqual(help_text.returncode, 0)
+        self.assertIn("apps uninstall", help_text.stdout)
+        self.assertFalse(Path(self.env["DEVLEASE_DIR"]).exists())
+
+    def test_bad_configuration_is_not_presented_as_defaults_or_used_by_the_service(self):
+        self.assertEqual(self.cli("config", "port", "invalid").returncode, 2)
+        with contextlib.closing(sqlite3.connect(Path(self.env["DEVLEASE_DIR"]) / "devlease.db")) as con, con:
+            con.execute("INSERT OR REPLACE INTO settings VALUES ('port','broken')")
+        for args in (("config",), ("config", "port"), ("serve",)):
+            with self.subTest(args=args):
+                result = self.cli(*args, timeout=3)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("REGISTRY_UNAVAILABLE", result.stderr)
+                self.assertIn("port", result.stderr)
+                self.assertEqual(result.stdout, "")
+        self.assertEqual(self.cli("config", "port", "0").returncode, 0)
+        self.assertEqual(json.loads(self.cli("config").stdout)["port"], 0)
+
+    def test_registry_path_blocked_before_service_start_or_lease_request(self):
+        Path(self.env["DEVLEASE_DIR"]).write_text("not a directory")
+        for args in (("serve", "--port", "7777"), ("acquire", "--kind", "ios", "--ttl", "1m")):
+            with self.subTest(args=args):
+                result = self.cli(*args, timeout=3)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("REGISTRY_UNAVAILABLE", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_plain_status_distinguishes_waiting_active_and_pending_cleanup(self):
+        lease = self.acquire("--device", "UDID-PHONE", ttl=".25h")
+        state = json.loads(self.cli("status", "--json").stdout)
+        phone = next(d for d in state["devices"] if d["native_id"] == lease["id"])
+        self.assertAlmostEqual(lease["expires_at"] - phone["lease"]["acquired_at"], 900)
+        self.assertIn("end=active", self.cli("history").stdout)
+        directory = Path(self.env["DEVLEASE_DIR"])
+        with contextlib.closing(sqlite3.connect(directory / "devlease.db")) as con, con:
+            con.execute("INSERT INTO waiters(kind,profile,os,holder,pid,note,since) "
+                        "VALUES('ios','phone','27','next',?,'UI tests',?)", (os.getpid(), time.time()))
+        with (directory / f"device-{phone['id']}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            release = self.cli("release", str(lease["lease"]))
+            self.assertTrue(json.loads(release.stdout)["cleanup_pending"])
+            status = self.cli("status")
+            self.assertIn("waiting: ios phone 27 - next: UI tests", status.stdout)
+            self.assertIn(f"cleanup pending for lease #{lease['lease']}: shutdown in progress", status.stdout)
+            self.assertIn(f"devlease release {lease['lease']}", status.stdout)
+        self.fake.write_text(json.dumps({**DEVICES, "shutdown_error": "SDK unavailable"}))
+        self.cli("release", str(lease["lease"]))
+        self.assertIn("SDK unavailable", self.cli("status").stdout)
+
+    def test_rejecting_unknown_request_does_not_add_a_decision(self):
+        result = self.cli("requests", "reject", "99")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no request 99", result.stderr)
+        self.assertEqual(json.loads(self.cli("requests", "list").stdout), [])
+
+
+class ServiceCLI(Base):
+    def setUp(self):
+        super().setUp()
+        # Never resolve the host's launchctl, even when testing a missing executable.
+        self.env["PATH"] = str(self.isolation_bin)
+        self.plist = Path(self.env["HOME"]) / "Library/LaunchAgents/dev.devlease.server.plist"
+
+    def test_install_uses_running_binary_and_registry_port_then_unloads(self):
+        self.stub("launchctl", """
+echo "$*" >> "$HOME/commands"
+if [ "$1" = bootout ]; then exit 3; fi
+[ -f "$3" ]
+""")
+        self.assertEqual(self.cli("config", "port", "8234").returncode, 0)
+        result = self.cli("service", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("http://127.0.0.1:8234", result.stdout)
+        agent = plistlib.loads(self.plist.read_bytes())
+        executable, *args = agent["ProgramArguments"]
+        self.assertTrue(BINARY.samefile(executable))
+        self.assertEqual(args, ["serve", "--port", "8234"])
+        self.assertNotIn("DEVLEASE_FAKE_FILE", agent["EnvironmentVariables"])
+        self.assertNotIn("GOCOVERDIR", agent["EnvironmentVariables"])
+        self.assertEqual(self.cli("service", "uninstall").returncode, 0)
+        self.assertFalse(self.plist.exists())
+        commands = (Path(self.env["HOME"]) / "commands").read_text().splitlines()
+        domain = f"gui/{os.getuid()}"
+        unload = f"bootout {domain}/dev.devlease.server"
+        self.assertEqual(commands, [unload, f"bootstrap {domain} {self.plist}", unload])
+
+    def test_install_does_not_claim_success_when_bootstrap_fails_silently(self):
+        self.stub("launchctl", "exit 5")
+        result = self.cli("service", "install")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("launchctl bootstrap failed", result.stderr)
+        self.assertNotIn("http://", result.stdout)
+
+    def test_missing_launchctl_preserves_plist_for_recovery(self):
+        for action in ("install", "uninstall"):
+            with self.subTest(action=action):
+                result = self.cli("service", action)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("launchctl", result.stderr)
+                self.assertTrue(self.plist.is_file())
+
+    def test_unwritable_agent_path_does_not_unload_working_service(self):
+        self.stub("launchctl", ': > "$HOME/called"')
+        self.plist.parent.mkdir(parents=True)
+        self.plist.mkdir()
+        result = self.cli("service", "install")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(self.plist.name, result.stderr)
+        self.assertFalse((Path(self.env["HOME"]) / "called").exists())
 
 
 class DeviceControls(Base):
@@ -2069,7 +2196,7 @@ class Web(Base):
         self.assertEqual(self.cli("status", "--json").returncode, 0)
         self.assertEqual(self.cli("config", "port", "0").returncode, 0)
         self.server = self.popen("serve", "--port", "0")
-        self.addCleanup(Lifecycle.stop_process, self, self.server)
+        self.addCleanup(self.stop_server)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             if select.select([self.server.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
@@ -2083,6 +2210,16 @@ class Web(Base):
             if self.server.poll() is not None:
                 self.fail(f"server exited during startup: {self.server.communicate()}")
         self.fail("serve --port 0 did not report its listening address")
+
+    def stop_server(self):
+        # Let the service flush coverage on exit; crash tests still use SIGKILL.
+        self.server.terminate()
+        try:
+            self.server.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.server.kill()
+            self.server.communicate(timeout=5)
+            self.fail("service did not stop after SIGTERM")
 
     def get(self, path, headers=None):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", headers=headers or {})

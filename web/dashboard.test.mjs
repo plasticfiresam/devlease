@@ -23,6 +23,7 @@ async function openDashboard(api, devices = [], { lease = true, apps = {} } = {}
   const binary = process.env.DEVLEASE_BIN ?? fileURLToPath(new URL('../devlease', import.meta.url))
   assert.ok(isAbsolute(binary), 'DEVLEASE_BIN must be an absolute path')
   const env = { HOME: home, DEVLEASE_DIR: join(dir, 'state'), DEVLEASE_FAKE_FILE: fake }
+  if (process.env.GOCOVERDIR) env.GOCOVERDIR = process.env.GOCOVERDIR
   const config = Bun.spawnSync([binary, 'config', 'port', '0'], { env })
   assert.equal(config.exitCode, 0, config.stderr.toString())
   if (lease && devices.length) {

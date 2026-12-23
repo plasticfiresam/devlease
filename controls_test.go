@@ -2,10 +2,15 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func controlState(t *testing.T, db *DB, name string) Row {
@@ -163,6 +168,161 @@ printf '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-0":[{"udid":"test
 	_, err := operateDevice(db, 1, deviceOperation{Action: "shutdown"})
 	if !isBad(err) || controlState(t, db, "test").S("state") != "off" {
 		t.Fatalf("mismatched second observation: %v", err)
+	}
+}
+
+func TestControlsNeverActOnUnverifiedRuntime(t *testing.T) {
+	for _, tc := range []struct {
+		name, fixture, diagnostic string
+		badRequest                bool
+	}{
+		{"removed since sync", `{"devices":[]}`, "runtime is unknown", true},
+		{"mid transition", `{"devices":[{"kind":"ios","native_id":"PHONE","runtime_state":"unknown"}]}`, "runtime is unknown", true},
+		{"discovery failed", `{"devices":[],"runtime_error":"no SDK"}`, "no SDK", false},
+		{"shutdown failed", `{"devices":[{"kind":"ios","native_id":"PHONE","booted":true}],"shutdown_error":"busy SDK"}`, "busy SDK", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, m, _, _ := idleTestDB(t, false)
+			idleScan(t, m, db, "ios")
+			id, err := exactDevice(db, "ios", "PHONE")
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := os.Getenv("DEVLEASE_FAKE_FILE")
+			if err := os.WriteFile(path, []byte(tc.fixture), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err = operateDevice(db, id, deviceOperation{Action: "shutdown"})
+			if err == nil || !strings.Contains(err.Error(), tc.diagnostic) || isBad(err) != tc.badRequest {
+				t.Fatalf("unexpected shutdown result: %v", err)
+			}
+			if got := controlState(t, db, "PHONE"); got.S("state") != "unknown" || got["serial"] != nil {
+				t.Fatalf("continued advertising a running device: %v", got)
+			}
+			if _, err := os.Stat(backendFakeLogPath(path)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected successful operation: %v", err)
+			}
+		})
+	}
+}
+
+func TestManualAndroidBootRefusesReusedPort(t *testing.T) {
+	db, _, _, _ := idleTestDB(t, true)
+	id, err := exactDevice(db, "android", "Pixel")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := os.Getenv("DEVLEASE_FAKE_FILE")
+	data := `{"devices":[{"kind":"android","native_id":"Pixel"}],"busy_ports":[5554]}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := operateDevice(db, id, deviceOperation{Action: "start"}); err == nil || !strings.Contains(err.Error(), "port in use") {
+		t.Fatalf("boot on occupied port: %v", err)
+	}
+	if got := controlState(t, db, "Pixel"); got.S("state") != "unknown" || got["port"] != nil {
+		t.Fatalf("occupied port published: %v", got)
+	}
+}
+
+func TestControlHonorsUnfinishedOwnedProcess(t *testing.T) {
+	db, _, _, _ := idleTestDB(t, false)
+	id, err := exactDevice(db, "ios", "PHONE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := stateFile("process-" + strconv.Itoa(id) + "-starting.json")
+	if err := os.WriteFile(record, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	token, err := os.Create(ownedTokenPath(record))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeOwnedFile(token)
+	if err := unix.Flock(int(token.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := operateDevice(db, id, deviceOperation{Action: "start"}); !isBad(err) || !strings.Contains(err.Error(), "unfinished owned process") {
+		t.Fatalf("start ignored a live token: %v", err)
+	}
+	if _, err := os.Stat(record); err != nil {
+		t.Fatalf("discarded live ownership: %v", err)
+	}
+}
+
+func TestDamagedGenerationDoesNotAuthorizeRemoval(t *testing.T) {
+	db, _, _, _ := idleTestDB(t, false)
+	id, err := exactDevice(db, "ios", "PHONE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := os.Getenv("DEVLEASE_FAKE_FILE")
+	data := `{"devices":[{"kind":"ios","native_id":"PHONE","booted":true}],"apps":{"PHONE":[{"id":"com.demo.app","type":"user"}]}}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	key := "last_lease_" + strconv.Itoa(id)
+	historyTestExec(t, db, `INSERT INTO settings VALUES(?,'corrupt')`, key)
+	op := deviceOperation{Action: "uninstall", AppID: "com.demo.app", Confirm: true, Generation: intPtr(0)}
+	if _, err := operateDevice(db, id, op); err == nil || isBad(err) {
+		t.Fatalf("accepted damaged generation: %v", err)
+	}
+	historyTestExec(t, db, `UPDATE settings SET value='1' WHERE key=?`, key)
+	result, err := operateDevice(db, id, deviceOperation{Action: "apps"})
+	if err != nil || len(result["apps"].([]installedApp)) != 1 {
+		t.Fatalf("app lost on bad marker: %v, %v", result, err)
+	}
+}
+
+func TestOlderFailedScanCannotInvalidateNewerPlatformObservation(t *testing.T) {
+	db, m, _, _ := idleTestDB(t, false)
+	idleScan(t, m, db, "ios")
+	if err := recordRuntime(db, "ios", now()-10, nil, errors.New("old failure")); err != nil {
+		t.Fatal(err)
+	}
+	if got := controlState(t, db, "PHONE"); got.S("state") != "running" || got["error"] != nil {
+		t.Fatalf("new scan overwritten: %v", got)
+	}
+}
+
+func TestIdleShutdownFailureRetriesOnNextScan(t *testing.T) {
+	db, m, clock, stopped := idleTestDB(t, false)
+	idleScan(t, m, db, "ios")
+	stop := m.stop
+	m.stop = func(Device, []*os.File, time.Time) error { return errors.New("shutdown failed") }
+	*clock = clock.Add(3601 * time.Second)
+	idleScan(t, m, db, "ios")
+	if got := controlState(t, db, "PHONE"); got.S("state") != "running" {
+		t.Fatalf("failed shutdown reported as off: %v", got)
+	}
+	m.stop = stop
+	*clock = clock.Add(30 * time.Second)
+	idleScan(t, m, db, "ios")
+	if stopped() != 1 || controlState(t, db, "PHONE").S("state") != "off" {
+		t.Fatal("failed shutdown was not retried")
+	}
+}
+
+func TestIdleShutdownCannotPublishSuccessIfRuntimeCommitFails(t *testing.T) {
+	db, m, clock, _ := idleTestDB(t, false)
+	idleScan(t, m, db, "ios")
+	m.stop = func(Device, []*os.File, time.Time) error {
+		historyTestExec(t, db, `CREATE TRIGGER reject_state BEFORE INSERT ON settings
+			WHEN NEW.key='runtime_ios' BEGIN SELECT RAISE(ABORT,'no space for runtime'); END`)
+		return nil
+	}
+	*clock = clock.Add(3601 * time.Second)
+	if _, err := m.scan(db, "ios"); err == nil || !strings.Contains(err.Error(), "no space for runtime") {
+		t.Fatalf("registry error hidden as a successful scan: %v", err)
+	}
+	historyTestExec(t, db, "DROP TRIGGER reject_state")
+	id, err := exactDevice(db, "ios", "PHONE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := operateDevice(db, id, deviceOperation{Action: "start"}); err != nil {
+		t.Fatalf("failed publication leaked the reservation: %v", err)
 	}
 }
 

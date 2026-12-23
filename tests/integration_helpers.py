@@ -59,6 +59,8 @@ class MobileFixture(unittest.TestCase):
             "XDG_CACHE_HOME": str(self.dir / "cache"),
             "XDG_STATE_HOME": str(self.dir / "state-xdg"),
         }
+        if directory := os.getenv("GOCOVERDIR"):
+            self.env["GOCOVERDIR"] = directory
         self.executable("devlease", '''
 import json, os, sys
 with open(os.environ["EXAMPLE_TRACE"], "a") as trace:

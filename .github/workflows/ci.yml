@@ -35,29 +35,30 @@ jobs:
         with:
           version: v2.16.0
       - run: go vet ./...
-      - run: go test -race -coverprofile="$RUNNER_TEMP/coverage.out" ./...
-        env:
-          GORACE: atexit_sleep_ms=0
-      - name: Report coverage
-        run: go tool cover -func="$RUNNER_TEMP/coverage.out" >> "$GITHUB_STEP_SUMMARY"
-      - run: go build -trimpath -o devlease .
-      - run: python3 -m unittest discover -s tests -v
-      - name: Compare CLI, HTTP, registry and resource usage against Python
-        run: |
-          baseline="$RUNNER_TEMP/python-baseline"
-          mkdir "$baseline"
-          git archive 6cc9d406bec3004431a9f397b32b9e5226e051d8 src/devlease | tar -xf - -C "$baseline"
-          python3 scripts/parity.py --baseline "$baseline"
       - uses: oven-sh/setup-bun@v2
         if: runner.os == 'Linux'
         with:
           bun-version: 1.5.0
-      - name: Exercise packaged dashboard in Chrome
+      - name: Install dashboard test dependencies
         if: runner.os == 'Linux'
         working-directory: web
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Test Go, integrations and Python parity; enforce combined coverage
+        shell: bash
         run: |
-          bun install --frozen-lockfile --ignore-scripts
-          bun test --timeout 15000
+          baseline="$RUNNER_TEMP/python-baseline"
+          mkdir "$baseline"
+          git archive 6cc9d406bec3004431a9f397b32b9e5226e051d8 src/devlease | tar -xf - -C "$baseline"
+          options=()
+          if [[ "$RUNNER_OS" == Linux ]]; then options+=(--browser); fi
+          python3 scripts/check_coverage.py --baseline "$baseline" --output "$RUNNER_TEMP/coverage.out" "${options[@]}"
+      - name: Save combined statement coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ runner.os }}
+          path: ${{ runner.temp }}/coverage.out
+          if-no-files-found: ignore
       - name: Verify the standalone executable outside the checkout
         run: |
           GOBIN="$RUNNER_TEMP/bin" go install .

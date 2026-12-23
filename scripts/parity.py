@@ -122,6 +122,8 @@ class Client:
             "XDG_CACHE_HOME": str(root / "cache"), "XDG_CONFIG_HOME": str(root / "config"),
             "XDG_DATA_HOME": str(root / "data"), "XDG_STATE_HOME": str(root / "xdg-state"),
         }
+        if directory := os.getenv("GOCOVERDIR"):
+            self.env["GOCOVERDIR"] = directory
 
     def with_command(self, command):
         # Do not recreate or rewrite the shared device fixture.
@@ -239,6 +241,8 @@ def parse_args():
     parser.add_argument("--baseline", required=True, type=Path, help="Python 6cc9d40 checkout containing src/devlease")
     parser.add_argument("--binary", type=Path, default=Path(__file__).resolve().parents[1] / "devlease",
                         help="Go executable (default: absolute project-root devlease)")
+    parser.add_argument("--resource-binary", type=Path,
+                        help="uninstrumented Go executable for resource measurements")
     parser.add_argument("--samples", type=int, default=7, help="paired hook samples (minimum 3)")
     parser.add_argument("--max-time-ratio", type=float, default=1.5, help="maximum Go/Python median hook latency")
     parser.add_argument("--max-rss-ratio", type=float, default=1.5,
@@ -250,6 +254,10 @@ def parse_args():
         parser.error("--baseline must contain src/devlease/__main__.py")
     if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
         parser.error("--binary must be an executable file; build the Go CLI first")
+    if args.resource_binary is not None:
+        args.resource_binary = args.resource_binary.resolve()
+        if not args.resource_binary.is_file() or not os.access(args.resource_binary, os.X_OK):
+            parser.error("--resource-binary must be an executable file")
     if args.samples < 3:
         parser.error("--samples must be at least 3")
     if not all(math.isfinite(v) and v > 0 for v in (args.max_time_ratio, args.max_rss_ratio)):
@@ -280,6 +288,10 @@ def main():
             interchange(writer, writer.with_command(second))
             print(f"PASS {label}", flush=True)
         baseline, candidate = pair("resources")
+        if args.resource_binary is not None:
+            candidate = candidate.with_command([str(args.resource_binary)])
+            for client in (baseline, candidate):
+                client.env.pop("GOCOVERDIR", None)
         compare_resources(baseline, candidate, args, read_until)
     print("PASS parity gate (fake devices only)", flush=True)
     return 0

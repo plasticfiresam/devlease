@@ -155,20 +155,27 @@ The tests exercise the CLI, hook and web service against fake devices. No mobile
 ```sh
 golangci-lint fmt
 golangci-lint run
-go test -race -coverprofile=/tmp/devlease-coverage.out ./...
+go test -race ./...
 go build -o devlease .
 python3 -m unittest discover -s tests -v
 ```
 
 Use `golangci-lint` v2.16.0 as in CI. It runs gofumpt and goimports and checks error handling,
-function complexity and Go doc comments. Only tests need Python 3.11+. To compare the CLI,
-HTTP, registry compatibility and resource use with the last Python version:
+function complexity and Go doc comments. Only tests need Python 3.11+. To run the complete
+parity and coverage checks:
 
 ```sh
 baseline=$(mktemp -d)
 git archive 6cc9d406bec3004431a9f397b32b9e5226e051d8 src/devlease | tar -xf - -C "$baseline"
-python3 scripts/parity.py --baseline "$baseline"
+python3 scripts/check_coverage.py --baseline "$baseline" --output "$baseline/coverage.out"
+go tool cover -func="$baseline/coverage.out"
 ```
+
+CI requires at least 90% Go statement coverage on each OS. The combined profile includes
+Go tests with `-race`, integration tests and Python parity checks. Linux CI adds `--browser`
+for Chrome tests (install the `web/` dependencies first when running locally).
+Resource comparisons use an uninstrumented binary. To run just the parity checks,
+use `python3 scripts/parity.py --baseline "$baseline"`.
 
 Rebuild the executable after updating the packaged page.
 

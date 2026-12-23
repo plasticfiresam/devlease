@@ -5,7 +5,7 @@
 [Русский](README.md) · [Quick start](#quick-start) · [Examples](examples/) · [Documentation](#documentation)
 
 [![CI](https://github.com/plasticfiresam/devlease/actions/workflows/ci.yml/badge.svg)](https://github.com/plasticfiresam/devlease/actions/workflows/ci.yml)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue)](pyproject.toml)
+[![Go 1.24+](https://img.shields.io/badge/Go-1.24%2B-blue)](go.mod)
 [![MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 Two agents start testing at once. One reinstalls the app on an iPhone while the other is taking
@@ -29,21 +29,20 @@ sequenceDiagram
 
 ## Installation
 
-You need Python 3.11+ on a POSIX system. For iOS, use macOS with Xcode. For Android, install
-the Android SDK. `devlease` has no third-party Python runtime dependencies.
+Build on macOS or Linux with Go 1.24+ and a C compiler (SQLite via cgo).
+For iOS, use macOS with Xcode. For Android, install the Android SDK. From the repository root:
 
 ```sh
-uv tool install git+https://github.com/plasticfiresam/devlease
+go install .
 ```
 
-<details>
-<summary>Install with pipx instead</summary>
+Add `$(go env GOPATH)/bin` to `PATH` unless you set `GOBIN`. Only the `devlease`
+executable is needed at runtime; it includes SQLite and the dashboard.
 
-```sh
-pipx install git+https://github.com/plasticfiresam/devlease
-```
-
-</details>
+Before upgrading, finish active leases and back up `DEVLEASE_DIR`. Check `command -v devlease`
+and the path used by your hook. If using a LaunchAgent, run `devlease service install` with
+the new executable and your previous port. Only the Go version is supported. Do not run
+two different services on the same registry.
 
 ## Quick start
 
@@ -154,8 +153,32 @@ devlease config limit_ios 3
 The tests exercise the CLI, hook and web service against fake devices. No mobile SDKs required.
 
 ```sh
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+golangci-lint fmt
+golangci-lint run
+go test -race ./...
+go build -o devlease .
+python3 -m unittest discover -s tests -v
 ```
+
+Use `golangci-lint` v2.16.0 as in CI. It runs gofumpt and goimports and checks error handling,
+function complexity and Go doc comments. Only tests need Python 3.11+. For coverage and resources:
+
+```sh
+report=$(mktemp)
+python3 scripts/check_coverage.py --output "$report"
+go tool cover -func="$report"
+go build -trimpath -o devlease .
+python3 scripts/check_resources.py --binary ./devlease
+```
+
+CI requires at least 90% Go statement coverage on each OS. The combined profile includes
+Go tests with `-race` and CLI, hook and HTTP integration contracts. Linux CI adds `--browser`
+for Chrome tests (install the `web/` dependencies first when running locally).
+Hook latency and memory measurements use uninstrumented builds. If the PR target or previous
+`main` revision already contains Go, CI compares medians against that binary (limit 1.5×).
+Otherwise it reports standalone measurements. Locally, add `--baseline-binary /path/to/previous` to compare.
+
+Rebuild the executable after updating the packaged page.
 
 To edit the dashboard, install [Bun](https://bun.sh/). In `web/`, run
 `bun install --frozen-lockfile` and `bun run build`. Keep the generated

@@ -106,6 +106,6 @@ Upgrades preserve existing records and IDs. Pruned lease and request IDs are nev
 An old row without a process
 start time cannot establish inherited ownership; unknown liveness does not trigger shutdown.
 The CLI returns 1 for `REGISTRY_UNAVAILABLE`: stop device work, restore database access, then
-check `status --json` and the separate hook probe. Ancestry and locking require POSIX (`ps`,
-`flock`, `waitid`); this coordinates trusted local processes and does not isolate a user who can edit
+check `status --json` and the separate hook probe. Ancestry and locking require macOS or Linux
+(`flock`, `waitid`); this coordinates trusted local processes and does not isolate a user who can edit
 the database or kill arbitrary processes.

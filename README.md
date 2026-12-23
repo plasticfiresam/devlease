@@ -5,7 +5,7 @@
 [English](README.en.md) · [Быстрый старт](#быстрый-старт) · [Примеры](examples/README.md) · [Документация](#документация)
 
 [![CI](https://github.com/plasticfiresam/devlease/actions/workflows/ci.yml/badge.svg)](https://github.com/plasticfiresam/devlease/actions/workflows/ci.yml)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue)](pyproject.toml)
+[![Go 1.24+](https://img.shields.io/badge/Go-1.24%2B-blue)](go.mod)
 [![MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 Два агента запускают тесты одновременно. Один переустанавливает приложение на iPhone,
@@ -30,21 +30,20 @@ sequenceDiagram
 
 ## Установка
 
-Нужен Python 3.11+ на POSIX-системе. Для iOS нужны macOS и Xcode, для Android — Android SDK.
-У самого `devlease` нет сторонних Python-зависимостей.
+Для сборки на macOS или Linux нужны Go 1.24+ и компилятор C (SQLite через cgo).
+Для iOS нужны macOS и Xcode, для Android — Android SDK. Из корня репозитория:
 
 ```sh
-uv tool install git+https://github.com/plasticfiresam/devlease
+go install .
 ```
 
-<details>
-<summary>Установка через pipx</summary>
+Добавьте `$(go env GOPATH)/bin` в `PATH`, если не задан свой `GOBIN`. Для запуска
+нужен только бинарник `devlease`: в него включены SQLite и веб-панель.
 
-```sh
-pipx install git+https://github.com/plasticfiresam/devlease
-```
-
-</details>
+Перед обновлением завершите активные аренды и сохраните резервную копию `DEVLEASE_DIR`.
+Проверьте `command -v devlease` в терминале и путь в настройках хука. Если использовали
+LaunchAgent, выполните `devlease service install` новым бинарником с прежним портом.
+Поддерживается только версия на Go; не запускайте два разных сервиса на одном реестре.
 
 ## Быстрый старт
 
@@ -156,8 +155,33 @@ devlease config limit_ios 3
 Тесты запускают CLI, хук и веб-сервис на фиктивных устройствах. Мобильные SDK не нужны.
 
 ```sh
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+golangci-lint fmt
+golangci-lint run
+go test -race ./...
+go build -o devlease .
+python3 -m unittest discover -s tests -v
 ```
+
+Используйте `golangci-lint` v2.16.0, как в CI. Он запускает gofumpt и goimports, проверяет
+обработку ошибок, сложность функций и комментарии Go Doc. Python 3.11+ нужен только для тестов.
+Для проверки покрытия и ресурсов:
+
+```sh
+report=$(mktemp)
+python3 scripts/check_coverage.py --output "$report"
+go tool cover -func="$report"
+go build -trimpath -o devlease .
+python3 scripts/check_resources.py --binary ./devlease
+```
+
+CI требует не менее 90% покрытия операторов Go на каждой ОС. В профиль входят
+Go-тесты с `-race` и интеграционные тесты контрактов CLI, хука и HTTP. На Linux CI добавляет
+`--browser` для тестов Chrome (локально сначала установите зависимости `web/`).
+Замеры времени хука и памяти выполняются без счётчиков покрытия. Если в целевой ревизии PR
+или предыдущей версии `main` уже есть Go, CI сравнивает медианы с её бинарником (предел 1,5×).
+Иначе выводит только замеры. Локально для сравнения добавьте `--baseline-binary /path/to/previous`.
+
+После изменения готовой страницы пересоберите бинарник.
 
 Для изменения веб-интерфейса нужен [Bun](https://bun.sh/). В каталоге `web/` выполните
 `bun install --frozen-lockfile`, затем `bun run build`. Сохраните собранный

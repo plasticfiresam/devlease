@@ -4,7 +4,8 @@
 
 Add the [devlease skill](../skills/devlease/SKILL.md) directory to your agent’s skills directory. The skill tells the agent how to lease devices. It does not intercept commands.
 
-Codex leases devices with the same CLI; Claude Code's hook registration does not apply to Codex.
+Codex leases devices with the same CLI. Claude Code's hook registration does not intercept
+ordinary terminal input or register a hook in other agents.
 
 ## Set up Claude Code
 
@@ -66,16 +67,24 @@ Use the [Flutter and React Native examples](../examples/README.md) with Make or 
 
 ## What the hook checks
 
-It blocks `simctl create|clone`, `avdmanager create avd` and `flutter emulators --create`, and any
-command that drives a pool device (`boot`, `install`, `launch`, `flutter run -d`, `adb -s`,
-`emulator -avd` and the like) while nobody holds a lease on it. The hook checks neighbouring shell
-commands separately: `cd … && devlease run …` passes and a subsequent command outside `devlease`
-is checked on its own. A literal MR description in quotes or `--description "$(cat <<'EOF' …)"`
-is treated as text.
+The hook blocks direct creation and cloning (`simctl create`, `simctl clone`,
+`avdmanager create avd`, `flutter emulators --create`). Recognized operations on known pool
+devices, including `simctl shutdown`, `flutter run -d`, `adb -s` and `emulator -avd`,
+require **your own** active lease. Sharing a name with another device does not grant access to it.
 
-The hook inspects command text, not external scripts or the identity of the
-lease holder. If the registry is broken or busy, the hook lets the command through with
-`REGISTRY_UNAVAILABLE`; this does not verify the guard or authorize device work. The hook's
-SQLite wait is capped at 0.2 seconds; it does not run shutdown or wait for a device cleaner.
+- For `run` and `acquire --pid`, the owner must be a live ancestor of the hook with matching PID
+  and start time. A plain `acquire` requires the same immediate parent process. Its exit does
+  not cancel the manual lease: you must still release it.
+- A lease number, directory, holder or session label alone does not grant access.
+  If the runner uses different processes for each call, put the entire operation inside
+  `devlease run --boot`. Never release someone else's lease after `LEASE_NOT_OWNED`.
+- If a required registry check fails, the hook refuses with exit 2 (`REGISTRY_UNAVAILABLE`).
+  SQLite waits are capped at 0.2 seconds. It never invokes an SDK or waits for device cleanup.
+
+Ordinary commands (`git status`, `go test`, `npm run build`) skip registry and process checks.
+The hook checks neighbouring commands separately: `cd … && devlease run …` passes but a
+following command outside `devlease` is checked independently. Literal quoted MR descriptions
+are not commands. The hook sees only the supplied text, cannot inspect external scripts or
+resolve every dynamic target, and is not system-wide isolation.
 
 [Troubleshoot refusals and unavailable registries](troubleshooting.en.md)

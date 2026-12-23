@@ -61,7 +61,7 @@ class FlutterIntegration(MobileFixture):
                     with self.subTest(tool=tool, kind=kind, code=code):
                         self.assert_run(self.command(tool, kind), kind,
                                         expected_code=2 if tool == "make" else (code or 1),
-                                        CLIENT_EXIT=str(code), SHUTDOWN_FAIL="1")
+                                        CLIENT_EXIT=str(code), shutdown_failure=True)
 
     def test_examples_accept_a_flutter_launcher_and_lease_selectors(self):
         self.executable("fvm", '''

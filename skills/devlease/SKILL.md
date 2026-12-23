@@ -61,6 +61,12 @@ devlease run --kind android --ttl 5m --boot --note "check test package" -- \
 install or upgrade test, inspect the package **on the leased device** before changing it. If
 there is an installation you cannot replace, release it and use a suitable QA device.
 
+The guard checks known pool targets against the live process, not just the lease ID or holder
+label. For `run` or `acquire --pid`, the owner must be a live ancestor with matching birth time.
+For plain `acquire`, the same immediate parent must launch acquisition and the hook. A conflicting
+session label also prevents access. If the runner changes processes between calls, prefer one
+`devlease run --boot` around the work. The hook inspects command text, not external scripts.
+
 For several shell calls, use the same task-private directory for `lease.json`. Save only stdout:
 queue messages and errors go to stderr. Piping through `tail` can hide a failed acquisition.
 
@@ -190,7 +196,8 @@ still work; renewal does not enlarge an already established run command budget.
 `run` stops its own command group on TTL, SIGINT, SIGTERM and SIGHUP, and a separate supervisor
 also stops it if the CLI owner is killed with SIGKILL. Descendants that intentionally detach
 into a separate group/session are unsupported. Signal status is `128 + signal`; command startup
-failure is 127. After a hard crash, the next registry call reaps a confirmed dead owner or waits
+failure is 127. A signal received during release does not replace the completed command's exit code.
+After a hard crash, the next registry call reaps a confirmed dead owner or waits
 for TTL. The nested run does not automatically release the parent on any of these paths.
 
 The command and its supervisor share a private group. The live owner also kills that group if
@@ -239,10 +246,11 @@ An occupied device lock does not consume the backend attempt: retrying the lock 
 by `--wait` and does not repeat a failed backend call.
 
 `REGISTRY_UNAVAILABLE` from the CLI exits 1. Stop device work, restore access and verify
-`devlease status --json`, then the separate hook probe. The hook reports this diagnostic but
-keeps ordinary commands allowed, with a 0.2-second SQLite wait and no backend shutdown calls;
-this does not verify the guard or authorize device work. Process ancestry and locks use POSIX
-`ps`, `flock` and `waitid`. They coordinate trusted local processes, not hostile users with database or
+`devlease status --json`, then the separate hook probe. Commands without device operations
+skip registry and process checks. For commands requiring inspection, the hook refuses on
+registry failure (exit 2), with a 0.2-second SQLite wait and no backend shutdown calls.
+This does not verify the guard or authorize device work. Process ancestry and locks on macOS
+and Linux coordinate trusted local processes, not hostile users with database or
 process-control access.
 
 Selectors: `--profile phone|tablet|<part of the name>`, `--os 27.0` (iOS) or `--os 35` (Android API),
@@ -270,6 +278,8 @@ does not establish the source.
 | `waiting` on stderr | Acquisition is queued; let that call wait. Do not poll, create a device, or use someone else's lease. |
 | `INHERITED_LEASE_REFUSED`, exit 2 | Parent unverified or incompatible; return to its run and inspect status. Leave that environment before separate work. |
 | `CLEANUP_PENDING`, release exit 1 | Fix the backend, confirm any hung call finished, retry the old release and inspect status JSON; the device stays unavailable. |
+| `LEASE_NOT_OWNED` | Stop. Check `devlease status --json`; never release another holder's lease. Use your own `devlease run --boot` for a new operation. |
+| `INVALID_HOOK_INPUT` | Stop device work. Report the invalid event to the runner owner and repeat the separate probe after repair. |
 | `REGISTRY_UNAVAILABLE` | Stop device work, restore access, then check status and the separate probe. Ordinary commands remain allowed by the hook. |
 | `75` with the registry wait-timeout diagnostic | No lease was acquired; report the timeout. A retry or another compatible selector must respect the queue. |
 | `124` with the registry lease-expiry diagnostic from `run` | Command stopped; a top-level run releases its lease, a nested run preserves its parent. Check cleanup before continuing. |
@@ -291,6 +301,9 @@ Result `exists` means a matching device is already there: use the `id` it return
 is ready, so `acquire` it. `pending` (exit 4) means the pool or the disk is at its limit and a human
 decides in the web page; continue with another task or report it. A different `--name` does not
 guarantee a fresh device: `exists` may return a matching model and OS under another name.
+
+For a human's `requests approve`, exit 0 means the decision was processed, not that creation
+succeeded. Read `status` in JSON. A `failed` result from `request-device` itself exits 1.
 
 If `failed` reports a missing Android image, retry the same request with a **listed local image**
 that fits the test, e.g. `--image 'system-images;android-36;google_apis_ps16k;arm64-v8a'`.

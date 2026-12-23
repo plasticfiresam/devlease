@@ -151,6 +151,9 @@ devlease request-device --kind android --name Pixel_9_API_36 \
 либо `devlease requests reject <id>`. Если подходящих образов Android нет, devlease покажет
 команду `sdkmanager` для ручной установки, но сам ничего не скачает.
 
+Код `0` у `requests approve` означает, что решение обработано. Проверяйте `status` в JSON:
+создание может завершиться со статусом `failed`. Для `request-device` этот статус даёт код `1`.
+
 ## Остальные команды
 
 - [`config`, `serve`, `service install` и `service uninstall`](configuration.md) — настройки и веб-интерфейс.
@@ -172,6 +175,7 @@ devlease request-device --kind android --name Pixel_9_API_36 \
 
 `run` также передаёт код самой команды. В частности, `75` и `124` не доказывают таймаут.
 Сверяйте stderr и момент ошибки: дочерняя команда тоже может печатать похожие сообщения.
+Если сигнал пришёл уже во время освобождения устройства, он не меняет код завершившейся команды.
 
 - `devlease: no <kind> device became free in <wait>` — команда ещё не запускалась.
 - `devlease: lease <number> ran out, stopping the command` — срок аренды истёк во время работы.

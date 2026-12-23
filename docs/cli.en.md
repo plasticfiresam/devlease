@@ -149,6 +149,9 @@ At the [pool or disk limit](configuration.en.md), a human decides in the dashboa
 `devlease requests reject <id>`. If no suitable Android image is installed, devlease shows
 a `sdkmanager` command for a human to run. It does not download images.
 
+Exit code `0` from `requests approve` means the decision was processed. Check `status` in the
+JSON response: creation can still return `failed`. For `request-device`, `failed` exits `1`.
+
 ## Other commands
 
 - [`config`, `serve`, `service install` and `service uninstall`](configuration.en.md) — settings and dashboard.
@@ -170,6 +173,7 @@ a `sdkmanager` command for a human to run. It does not download images.
 
 `run` also passes through the child’s exit code. In particular, `75` and `124` alone do not
 prove a timeout. Check stderr and timing: the child can print similar messages too.
+A signal received during device release does not change the completed command's exit code.
 
 - `devlease: no <kind> device became free in <wait>` — the command never started.
 - `devlease: lease <number> ran out, stopping the command` — the lease expired during execution.

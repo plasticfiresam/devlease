@@ -132,7 +132,8 @@ mise передаёт код задачи; Make при ошибке рецепт
 Нужны уже установленные Python 3.11+, Make и mise. Из корня репозитория `devlease`:
 
 ```sh
-PYTHONPATH=src python3 -m unittest discover -s tests -p test_flutter_integration.py -v
+go build -o devlease .
+python3 -m unittest discover -s tests -p test_flutter_integration.py -v
 ```
 
 Тест копирует каждый пример в отдельный временный Flutter-каталог, подставляет
@@ -215,7 +216,8 @@ Metro тоже веди отдельно разрешённой задачей: 
 даёт 127 (для Make — 2). Ошибка выбора точного устройства даёт 2.
 
 ```sh
-PYTHONPATH=src python3 -m unittest discover -s tests -p test_react_native_integration.py -v
+go build -o devlease .
+python3 -m unittest discover -s tests -p test_react_native_integration.py -v
 ```
 
 Тесты вызывают настоящие Make, mise `--skip-tools` и devlease с fake-устройствами,

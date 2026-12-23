@@ -23,6 +23,9 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "__supervise":
+			if len(os.Args) > 3 && os.Args[3] == "startup" && os.Getenv("DEVLEASE_TEST_KILLED_DETACH") == "1" {
+				os.Exit(ownedKilledDetachFixture(os.Args[2:]))
+			}
 			os.Exit(supervise(os.Args[2:]))
 		case "__owned_fixture":
 			os.Exit(ownedFixture(os.Args[2:]))
@@ -80,6 +83,37 @@ func ownedFixture(args []string) int {
 	}
 	_, _ = io.Copy(io.Discard, connection) // Fixture runs until peer EOF or disconnect.
 	return 0
+}
+
+// ownedKilledDetachFixture crashes after publishing a successful handoff while
+// its child still holds the lifetime token in the observer's process group.
+func ownedKilledDetachFixture(args []string) int {
+	owner := os.NewFile(3, "owned-owner")
+	token := os.NewFile(4, "owned-token")
+	result := os.NewFile(5, "owned-result")
+	for _, fd := range []int{3, 4, 5} {
+		unix.CloseOnExec(fd)
+	}
+	var message [1]byte
+	if _, err := io.ReadFull(owner, message[:]); err != nil || ownedMessage(message[0]) != ownedStart {
+		return 91
+	}
+	child := exec.Command(args[3], args[4:]...)
+	child.ExtraFiles = []*os.File{token}
+	if err := child.Start(); err != nil {
+		return 92
+	}
+	if _, err := io.ReadFull(owner, message[:]); err != nil || ownedMessage(message[0]) != ownedDetach {
+		return 93
+	}
+	if err := json.NewEncoder(result).Encode(RunOutcome{Reason: "detached", ExitCode: intPtr(0)}); err != nil {
+		return 94
+	}
+	ownedTestClose(result)
+	if err := unix.Kill(os.Getpid(), unix.SIGKILL); err != nil {
+		return 95
+	}
+	select {}
 }
 
 // ownedTestClose is best effort because tests deliberately close endpoints twice
@@ -342,14 +376,14 @@ func TestOwnedDoneRetainsLeaderUntilFinish(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("command exit did not notify its owner")
 	}
-	if err := waitOwnedExit(process.process.Pid); err != nil {
+	if _, err := waitOwnedExit(process.process.Pid); err != nil {
 		t.Fatalf("Done reaped the process-group anchor: %v", err)
 	}
 	code, outcome, err := process.Finish(false)
 	if err != nil || code != 23 || outcome == nil || outcome.Reason != "command-exited" || outcome.ExitCode == nil || *outcome.ExitCode != 23 {
 		t.Fatalf("finish: code=%d outcome=%v error=%v", code, outcome, err)
 	}
-	if !errors.Is(waitOwnedExit(process.process.Pid), syscall.ECHILD) {
+	if _, err := waitOwnedExit(process.process.Pid); !errors.Is(err, syscall.ECHILD) {
 		t.Fatal("Finish did not reap the observer")
 	}
 	if err := process.Signal(0); !errors.Is(err, os.ErrProcessDone) {
@@ -529,6 +563,40 @@ func TestOwnedStoppedObserverCannotAcknowledgeDetach(t *testing.T) {
 	var one [1]byte
 	if _, err := connection.Read(one[:]); !errors.Is(err, io.EOF) {
 		t.Fatalf("unacknowledged detach left emulator alive: %v", err)
+	}
+}
+
+func TestOwnedSignaledObserverCannotAcknowledgePublishedDetach(t *testing.T) {
+	executable, environment := ownedTestEnvironment(t)
+	environment = append(environment, "DEVLEASE_TEST_KILLED_DETACH=1")
+	listener, socket := ownedTestListener(t)
+	process, err := startStartupOwned([]string{executable, "__owned_fixture", "wait", socket}, 15,
+		time.Now().Add(5*time.Second), environment, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ownedTestFinish(t, process) })
+	if err := process.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// The fixture exits on socket EOF even if a regression preserves it.
+	connection, _ := ownedTestReady(t, listener)
+	code, outcome, err := process.Finish(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := connection.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var one [1]byte
+	if _, err := connection.Read(one[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("signaled observer's published detach left emulator alive: %v", err)
+	}
+	if code != 128+int(syscall.SIGKILL) || outcome != nil {
+		t.Fatalf("signaled observer acknowledged detach: code=%d outcome=%v", code, outcome)
+	}
+	if records := ownedTestGroups(t, 15); len(records) != 0 {
+		t.Fatalf("cleanup left ownership records: %v", records)
 	}
 }
 

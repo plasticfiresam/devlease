@@ -6,18 +6,7 @@ package main
 #include <sys/types.h>
 #include <sys/sysctl.h>
 #include <sys/proc.h>
-#include <sys/wait.h>
-#include <signal.h>
 #include <errno.h>
-
-static int devlease_waitid(int pid, int nonblock, int *exited) {
-    siginfo_t info = {0};
-    int options = WEXITED | WNOWAIT | (nonblock ? WNOHANG : 0);
-    if (waitid(P_PID, (id_t)pid, &info, options) < 0) return errno;
-    *exited = info.si_pid == pid &&
-        (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED);
-    return 0;
-}
 
 static int devlease_process_identity(int pid, long long *sec, long long *usec) {
     int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
@@ -40,29 +29,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func darwinOwnedExit(pid int, nonblock bool) (bool, error) {
-	var exited C.int
-	var mode C.int
-	if nonblock {
-		mode = 1
-	}
-	for {
-		code := C.devlease_waitid(C.int(pid), mode, &exited)
-		if code == 0 {
-			return exited != 0, nil
-		}
-		if syscall.Errno(code) != syscall.EINTR {
-			return false, syscall.Errno(code)
-		}
-	}
-}
-
-func waitOwnedExit(pid int) error {
+// waitOwnedExit reports a clean zero exit without reaping the group leader.
+func waitOwnedExit(pid int) (bool, error) {
 	// kqueue filters out Darwin's spurious stopped-child waitid reports. The
 	// final waitid observes status with WNOWAIT, keeping the group ID pinned.
 	queue, err := unix.Kqueue()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() {
 		_ = unix.Close(queue) // Best effort: this private kqueue has no recoverable writes.
@@ -74,15 +47,15 @@ func waitOwnedExit(pid int) error {
 	_, err = unix.Kevent(queue, changes, nil, nil)
 	if err != nil {
 		if errors.Is(err, syscall.ESRCH) {
-			exited, waitErr := darwinOwnedExit(pid, true)
+			exited, success, waitErr := observeOwnedExit(pid, true)
 			if waitErr != nil {
-				return waitErr
+				return false, waitErr
 			}
 			if exited {
-				return nil
+				return success, nil
 			}
 		}
-		return err
+		return false, err
 	}
 	var events [1]unix.Kevent_t
 	for {
@@ -91,26 +64,20 @@ func waitOwnedExit(pid int) error {
 			continue
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		if n == 0 {
 			continue
 		}
 		if events[0].Flags&unix.EV_ERROR != 0 && events[0].Data != 0 {
-			return syscall.Errno(events[0].Data)
+			return false, syscall.Errno(events[0].Data)
 		}
 		if events[0].Fflags&unix.NOTE_EXIT != 0 {
 			break
 		}
 	}
-	exited, err := darwinOwnedExit(pid, false)
-	if err != nil {
-		return err
-	}
-	if !exited {
-		return errors.New("owned observer exit notification had no exit status")
-	}
-	return nil
+	_, success, err := observeOwnedExit(pid, false)
+	return success, err
 }
 
 func ownedIdentity(pid int) (string, error) {

@@ -53,14 +53,15 @@ type ownedRecord struct {
 }
 
 type ownedProcess struct {
-	process *os.Process
-	pipe    *os.File
-	result  *os.File
-	record  string
-	startup bool
-	started bool
-	done    chan struct{}
-	doneErr error
+	process     *os.Process
+	pipe        *os.File
+	result      *os.File
+	record      string
+	startup     bool
+	started     bool
+	done        chan struct{}
+	doneErr     error
+	doneSuccess bool
 
 	mu       sync.Mutex
 	finished bool
@@ -362,7 +363,7 @@ func startOwnedMode(args []string, deviceID int, deadline time.Time, env []strin
 		startup: startup, done: make(chan struct{}),
 	}
 	go func() {
-		process.doneErr = waitOwnedExit(command.Process.Pid)
+		process.doneSuccess, process.doneErr = waitOwnedExit(command.Process.Pid)
 		close(process.done)
 	}()
 	if err := publishOwned(path, command.Process.Pid); err != nil {
@@ -472,8 +473,9 @@ func (p *ownedProcess) readOutcome() {
 	}
 }
 
-// Finish must run under the device lock. Unless an acknowledged startup detach
-// preserves the command, it kills the group and waits for the lifetime token.
+// Finish must run under the device lock. Only an acknowledged startup detach
+// followed by a successful observer exit preserves the command. Otherwise it
+// kills the group and waits for the lifetime token.
 // Failed cleanup retains the ownership record and unreaped group leader for a
 // safe retry; success forgets the record before reaping the numeric PGID anchor.
 // A nil outcome means the observer could not publish a result. Success is
@@ -529,7 +531,7 @@ func (p *ownedProcess) detachOwned() bool {
 	select {
 	case <-p.done:
 		p.readOutcome()
-		return p.doneErr == nil && p.outcome != nil && p.outcome.Reason == "detached" &&
+		return p.doneErr == nil && p.doneSuccess && p.outcome != nil && p.outcome.Reason == "detached" &&
 			p.outcome.ExitCode != nil && *p.outcome.ExitCode == 0
 	case <-timer.C:
 		return false

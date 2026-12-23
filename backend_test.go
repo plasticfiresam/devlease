@@ -613,7 +613,10 @@ fi`)
 	// normally. The boot path can then succeed only if it mistakes exit zero
 	// for an acknowledged handoff; no polling or scheduler timing is involved.
 	exited := make(chan error, 1)
-	go func() { exited <- waitOwnedExit(record.PGID) }()
+	go func() {
+		_, err := waitOwnedExit(record.PGID)
+		exited <- err
+	}()
 	select {
 	case err := <-exited:
 		if err != nil {

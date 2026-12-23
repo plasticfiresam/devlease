@@ -7,18 +7,12 @@ import (
 	"os"
 	"strconv"
 	"syscall"
-
-	"golang.org/x/sys/unix"
 )
 
-func waitOwnedExit(pid int) error {
-	for {
-		var information unix.Siginfo
-		err := unix.Waitid(unix.P_PID, pid, &information, unix.WEXITED|unix.WNOWAIT, nil)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
-	}
+// waitOwnedExit reports a clean zero exit without reaping the group leader.
+func waitOwnedExit(pid int) (bool, error) {
+	_, success, err := observeOwnedExit(pid, false)
+	return success, err
 }
 
 func ownedIdentity(pid int) (string, error) {

@@ -250,10 +250,17 @@ class OwnedProcess:
         return result
 
 
-def _run(cmd, timeout=120, input=None, *, lock_fd=None, already_stopped=None):
+def _run(cmd, timeout=120, input=None, *, lock_fds=(), already_stopped=None):
+    """Run a bounded backend command inheriting every protected device lock.
+
+    An Android console port may belong to a different registry entry than
+    the running AVD. Both must stay reserved even if the caller dies before
+    the child acts on that port. Return None only for an expected diagnostic
+    matching ``already_stopped``; other failures raise BackendError.
+    """
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input,
-                             pass_fds=() if lock_fd is None else (lock_fd,))
+                             pass_fds=lock_fds)
     except OSError as e:
         raise BackendError(f"could not execute {cmd[0]}: {e}") from e
     except subprocess.TimeoutExpired as e:
@@ -290,6 +297,11 @@ class IOS:
     kind = "ios"
 
     def list_devices(self):
+        """Read available iOS simulators and their power state in a single simctl call.
+
+        Keep shutdown and transitional devices in the pool, but only treat an
+        explicit Booted state as evidence for the service's idle timer.
+        """
         data = json.loads(_run(["xcrun", "simctl", "list", "devices", "available", "-j"]))
         found = []
         for runtime, devices in data["devices"].items():
@@ -297,19 +309,28 @@ class IOS:
             if not m:
                 continue
             for d in devices:
-                found.append({"native_id": d["udid"], "name": d["name"],
+                found.append({"native_id": d["udid"], "name": d["name"], "booted": d.get("state") == "Booted",
                               "profile": ios_profile(d["name"]), "os": f"{m[1]}.{m[2]}"})
         return found
 
+    def running_devices(self, inventory):
+        """Return (UDID, None) pairs for booted simulators from this scan.
+
+        iOS devices have stable UDIDs and no console port. Reuse the inventory
+        so registration and idle detection observe the same simulator state.
+        """
+        return [(d["native_id"], None) for d in inventory if d["booted"]]
+
     def boot(self, device, *, lock_fd=None, timeout=300):
         deadline = time.monotonic() + timeout
-        _run(["xcrun", "simctl", "boot", device["native_id"]], timeout=timeout, lock_fd=lock_fd,
+        lock_fds = () if lock_fd is None else (lock_fd,)
+        _run(["xcrun", "simctl", "boot", device["native_id"]], timeout=timeout, lock_fds=lock_fds,
              already_stopped=r"current state: Booted\b")
         _run(["xcrun", "simctl", "bootstatus", device["native_id"], "-b"],
-             timeout=max(.001, deadline - time.monotonic()), lock_fd=lock_fd)
+             timeout=max(.001, deadline - time.monotonic()), lock_fds=lock_fds)
 
-    def shutdown(self, device, *, lock_fd=None, timeout=30):
-        _run(["xcrun", "simctl", "shutdown", device["native_id"]], timeout=timeout, lock_fd=lock_fd,
+    def shutdown(self, device, *, lock_fds=(), timeout=30):
+        _run(["xcrun", "simctl", "shutdown", device["native_id"]], timeout=timeout, lock_fds=lock_fds,
              already_stopped=r"current state: Shutdown\b")
 
     def serial(self, device):
@@ -373,15 +394,53 @@ class Android:
     def verify_assignment(self, device):
         """An unbooted lease may target an idle pair or its own running AVD only."""
         if device["port"] not in self.idle_ports({device["port"]}):
-            self._verify_avd(sdk_tool("platform-tools", "adb"), device, time.monotonic() + 3, None)
+            self._verify_avd(sdk_tool("platform-tools", "adb"), device, time.monotonic() + 3)
 
-    def _verify_avd(self, adb, device, deadline, lock_fd, *, absent=None):
+    def running_devices(self, inventory):
+        """Return (AVD name, actual console port) pairs for online Android emulators.
+
+        An AVD launched manually need not use the registry's assigned port. Match
+        only emulator serials in adb's device state, never physical or offline
+        transports. Resolve each name independently: an unavailable console
+        invalidates that observation, not the other emulators. The monitor
+        intersects the results with the pool and shutdown verifies the name
+        again before issuing a kill.
+        """
+        if not inventory:
+            return []
+        adb = sdk_tool("platform-tools", "adb")
+        listing = _run([adb, "devices"], timeout=3)
+        running = []
+        for port in re.findall(r"^emulator-([0-9]+)[ \t]+device\b", listing, re.M):
+            try:
+                name = self._avd_name(adb, f"emulator-{port}", 3)
+            except BackendError as e:
+                print(f"devlease: cannot identify emulator-{port}: {e}", file=sys.stderr)
+                continue
+            running.append((name, int(port)))
+        return running
+
+    def _avd_name(self, adb, serial, timeout, lock_fds=(), absent=None):
+        """Read the console's first response line, excluding the trailing OK.
+
+        The caller supplies the remaining command budget and, for protected
+        operations, the device locks inherited by adb. Only an explicitly
+        allowed absence diagnostic returns None; other command errors propagate.
+        """
+        output = _run([adb, "-s", serial, "emu", "avd", "name"], timeout=timeout,
+                      lock_fds=lock_fds, already_stopped=absent)
+        return None if output is None else output.partition("\n")[0].strip()
+
+    def _verify_avd(self, adb, device, deadline, lock_fds=(), *, absent=None):
+        """Confirm the expected AVD still owns the serial within the caller's deadline.
+
+        Return False for a confirmed, allowed absence. A different or empty
+        name is an error, never permission to act on a recycled console port.
+        """
         serial = self.serial(device)
-        output = _run([adb, "-s", serial, "emu", "avd", "name"],
-                      timeout=max(.001, deadline - time.monotonic()), lock_fd=lock_fd, already_stopped=absent)
-        if output is None:
+        name = self._avd_name(adb, serial, max(.001, deadline - time.monotonic()), lock_fds, absent)
+        if name is None:
             return False
-        name = output.partition("\n")[0].strip()
         if name != device["native_id"]:
             raise BackendError(f"{serial}: expected AVD {device['native_id']}, got {name or 'unknown'}")
         return True
@@ -390,13 +449,14 @@ class Android:
         adb = sdk_tool("platform-tools", "adb")
         serial = self.serial(device)
         deadline = time.monotonic() + timeout
+        lock_fds = () if lock_fd is None else (lock_fd,)
         try:
             ready = _run([adb, "-s", serial, "shell", "getprop", "sys.boot_completed"],
-                         timeout=min(2, timeout / 10), lock_fd=lock_fd)
+                         timeout=min(2, timeout / 10), lock_fds=lock_fds)
         except BackendError:
             ready = ""
         if ready.strip() == "1":
-            self._verify_avd(adb, device, deadline, lock_fd)
+            self._verify_avd(adb, device, deadline, lock_fds)
             return  # release --keep-booted can leave an already running leased AVD
         emulator = sdk_tool("emulator", "emulator")
         process = OwnedProcess([emulator, "-avd", device["native_id"], "-port", str(device["port"]),
@@ -409,11 +469,11 @@ class Android:
                     raise BackendError(f"{serial} emulator exited during boot")
                 try:
                     out = _run([adb, "-s", serial, "shell", "getprop", "sys.boot_completed"],
-                               timeout=max(.001, min(5, deadline - time.monotonic())), lock_fd=lock_fd)
+                               timeout=max(.001, min(5, deadline - time.monotonic())), lock_fds=lock_fds)
                 except BackendError:
                     out = ""  # adb can be unavailable until this emulator has started
                 if out.strip() == "1":
-                    self._verify_avd(adb, device, deadline, lock_fd)
+                    self._verify_avd(adb, device, deadline, lock_fds)
                     if process.finish(preserve=True) != 0:
                         raise BackendError(f"{serial} startup observer exited before boot handoff")
                     return
@@ -424,7 +484,7 @@ class Android:
                 process.finish()
             raise
 
-    def shutdown(self, device, *, lock_fd=None, timeout=30):
+    def shutdown(self, device, *, lock_fds=(), timeout=30):
         serial = self.serial(device)
         adb = sdk_tool("platform-tools", "adb")
         absent = rf"error: device ['\"]?{re.escape(serial)}['\"]? not found\b"
@@ -434,17 +494,17 @@ class Android:
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 try:
-                    return _run([adb, "-s", serial, "get-state"], timeout=remaining, lock_fd=lock_fd,
+                    return _run([adb, "-s", serial, "get-state"], timeout=remaining, lock_fds=lock_fds,
                                 already_stopped=absent) is None
                 except _CommandTimeout as e:
                     raise BackendError(f"{serial} did not shut down within {timeout}s: {e}") from e
             raise BackendError(f"{serial} did not shut down within {timeout}s")
 
         try:
-            if not self._verify_avd(adb, device, deadline, lock_fd, absent=absent):
+            if not self._verify_avd(adb, device, deadline, lock_fds, absent=absent):
                 return
             if _run([adb, "-s", serial, "emu", "kill"], timeout=max(.001, deadline - time.monotonic()),
-                    lock_fd=lock_fd, already_stopped=absent) is None:
+                    lock_fds=lock_fds, already_stopped=absent) is None:
                 return
         except BackendError as e:
             # A closed console alone does not prove the emulator is gone. Without a kill
@@ -498,10 +558,28 @@ class Fake:
     def list_devices(self):
         return [d for d in self._data()["devices"] if d["kind"] == self.kind]
 
+    def running_devices(self, inventory):
+        """Reconstruct running devices without calling host tools in tests.
+
+        Start with the fixture's manual boots, then replay CLI boot and shutdown
+        records in order. Intersect with this platform's current inventory so
+        removed devices cannot keep an idle timer alive.
+        """
+        running = {d["native_id"] for d in inventory if d.get("booted")}
+        log = self.path.with_suffix(".log")
+        if log.exists():
+            for line in log.read_text().splitlines():
+                action, _, name = line.partition(" ")
+                if action == "boot":
+                    running.add(name)
+                elif action == "shutdown":
+                    running.discard(name)
+        return [(d["native_id"], d.get("port")) for d in inventory if d["native_id"] in running]
+
     def boot(self, device, *, lock_fd=None, timeout=300):
         self._log(f"boot {device['native_id']}")
 
-    def shutdown(self, device, *, lock_fd=None, timeout=30):
+    def shutdown(self, device, *, lock_fds=(), timeout=30):
         self._log(f"shutdown {device['native_id']}")
 
     def idle_ports(self, ports):

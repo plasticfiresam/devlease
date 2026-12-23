@@ -423,6 +423,41 @@ class Lifecycle(Base):
         self.acquire("--device", "UDID-PAD", "--wait", "1s")
         self.assertEqual(self.rows()[0]["end_reason"], "holder-dead")
 
+    def test_service_shuts_down_only_booted_unleased_devices_after_one_hour(self):
+        self.fake.write_text(json.dumps({"devices": [
+            dict(d, booted=d["native_id"] != "UDID-OLD") for d in DEVICES["devices"]]}))
+        self.assertEqual(self.cli("config", "max_ttl", "7200").returncode, 0)
+        self.acquire("--device", "UDID-PAD", ttl="7200s")
+        # Advance the service clock between discovery passes without opening the dashboard.
+        code = """
+import os, threading, time
+from pathlib import Path
+from devlease.server import serve
+
+log = Path(os.environ["DEVLEASE_FAKE_FILE"]).with_suffix(".log")
+wait = threading.Event.wait
+start = time.time()
+elapsed = 0
+time.time = lambda: start + elapsed
+time.monotonic = lambda: elapsed
+def advance(self, timeout=None):
+    global elapsed
+    if timeout is None or timeout < 30:
+        return wait(self, timeout)
+    if elapsed <= 3600 and log.exists():
+        os._exit(2)
+    if elapsed > 3600:
+        os._exit(0)
+    elapsed += 60
+    return False
+threading.Event.wait = advance
+serve(0)
+"""
+        service = subprocess.run([sys.executable, "-c", code], env=self.env,
+                                 capture_output=True, text=True, timeout=5)
+        self.assertEqual(service.returncode, 0, service.stderr)
+        self.assertCountEqual(self.log(), ["shutdown UDID-PHONE", "shutdown Pixel_8_API_35"])
+
     def test_service_reaps_expired_leases_without_http_requests(self):
         self.acquire("--device", "UDID-PAD", ttl=".1s")
         # A local registry must start maintenance even when reverse DNS is unavailable.
@@ -684,8 +719,8 @@ class Lifecycle(Base):
             f"with open({str(self.fake.with_suffix('.log'))!r},'a') as log: log.write('shutdown UDID-PAD\\n')\n"
         )
         code = ("import subprocess,sys;from devlease import backends;from devlease.cli import main\n"
-                "def shutdown(self, device, *, lock_fd=None, **kw):\n"
-                f" p=subprocess.Popen([sys.executable,'-c',{backend_code!r}],pass_fds=(lock_fd,))\n"
+                "def shutdown(self, device, *, lock_fds=(), **kw):\n"
+                f" p=subprocess.Popen([sys.executable,'-c',{backend_code!r}],pass_fds=lock_fds)\n"
                 " p.wait()\nbackends.Fake.shutdown=shutdown\nraise SystemExit(main(sys.argv[1:]))")
         cleaner = subprocess.Popen([sys.executable, "-c", code, "release", str(lease["lease"])], env=self.env,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1957,8 +1992,154 @@ class Hook(Base):
         self.assertEqual(self.hook("xcrun simctl create X Y Z").returncode, 0)
 
 
+class IdleShutdown(Base):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        from devlease import db, idle
+        self.con = self.enterContext(contextlib.closing(db.connect()))
+        self.monitor = idle.Monitor()
+        self.config = Path.home() / ".devlease" / "config.yaml"
+        self.config.parent.mkdir()
+
+    def scan(self, elapsed, kind="ios"):
+        with patch("time.monotonic", return_value=elapsed):
+            self.monitor.scan(self.con, kind)
+
+    def test_short_lease_between_scans_restarts_idle_time_and_config_is_reloaded(self):
+        self.fake.write_text(json.dumps({"devices": [dict(DEVICES["devices"][0], booted=True)]}))
+        self.scan(0)
+        lease = self.acquire("--device", "UDID-PHONE")
+        self.assertEqual(self.cli("release", str(lease["lease"]), "--keep-booted").returncode, 0)
+        self.scan(60)
+        self.config.write_text("# one minute\nidle_shutdown_minutes: 1  # reload\nmemory_refresh_seconds: 30\n")
+        self.scan(120)
+        self.assertEqual(self.log(), [])
+        self.scan(121)
+        self.scan(300)
+        self.assertEqual(self.log(), ["shutdown UDID-PHONE"])
+
+    def test_disabled_or_invalid_config_does_not_authorize_shutdown(self):
+        lease = self.acquire("--device", "UDID-PHONE", "--boot")
+        self.assertEqual(self.cli("release", str(lease["lease"]), "--keep-booted").returncode, 0)
+        self.scan(0)
+        self.config.write_text("idle_shutdown_minutes: 0\n")
+        self.scan(4000)
+        for value in ("-1", "true", "1.5", "1\nidle_shutdown_minutes: 2"):
+            self.config.write_text(f"idle_shutdown_minutes: {value}\n")
+            with self.assertRaisesRegex(ValueError, "config.yaml"):
+                self.scan(5000)
+        self.config.unlink()
+        self.scan(6000)
+        self.assertEqual(self.log(), ["boot UDID-PHONE"])
+        self.scan(9601)
+        self.assertEqual(self.log(), ["boot UDID-PHONE", "shutdown UDID-PHONE"])
+
+    def test_invalid_memory_setting_does_not_disable_idle_shutdown(self):
+        self.fake.write_text(json.dumps({"devices": [dict(DEVICES["devices"][0], booted=True)]}))
+        self.config.write_text("memory_refresh_seconds: invalid\nidle_shutdown_minutes: 1\n")
+        self.scan(0)
+        self.scan(61)
+        self.assertEqual(self.log(), ["shutdown UDID-PHONE"])
+
+    def test_pending_cleanup_and_busy_device_lock_prevent_idle_shutdown(self):
+        from devlease import pool
+        self.fake.write_text(json.dumps({"devices": [dict(d, booted=True) for d in DEVICES["devices"][:2]]}))
+        self.scan(0)
+        lease = self.acquire("--device", "UDID-PAD")
+        devices = {d["native_id"]: d["id"] for d in pool.state(self.con)["devices"]}
+        with pool.device_lock(devices["UDID-PAD"]):
+            result = self.cli("release", str(lease["lease"]))
+            self.assertTrue(json.loads(result.stdout)["cleanup_pending"])
+        self.scan(60)
+        with pool.device_lock(devices["UDID-PHONE"]):
+            self.scan(4000)
+        self.assertEqual(self.log(), [])
+        self.scan(4060)
+        self.assertEqual(self.log(), ["shutdown UDID-PHONE"])
+
+    def test_simctl_boot_state_resets_idle_timer(self):
+        del os.environ["DEVLEASE_FAKE_FILE"]
+        stopped = []
+        def simctl(cmd, **kwargs):
+            if cmd[2] == "shutdown":
+                stopped.append(cmd[3])
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            self.assertEqual(cmd[2:4], ["list", "devices"])
+            data = {"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-18-0": [
+                {"udid": "PHONE", "name": "iPhone", "state": state},
+                {"udid": "PAD", "name": "iPad", "state": "Shutdown"}]}}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
+        with patch("subprocess.run", side_effect=simctl):
+            for elapsed, state in ((0, "Booted"), (3601, "Shutdown"), (3700, "Booted"), (7300, "Booted")):
+                self.scan(elapsed)
+            self.assertEqual(stopped, [])
+            self.scan(7301)
+            self.assertEqual(stopped, ["PHONE"])
+
+    def test_delayed_android_kill_blocks_reassignment_of_both_avd_and_port(self):
+        from devlease import pool
+        pixel = DEVICES["devices"][-1]
+        self.fake.write_text(json.dumps({"devices": [pixel, dict(pixel, native_id="Other", name="Other")]}))
+        pool.sync(self.con, "android")
+        devices = pool.state(self.con)["devices"]
+        port = next(d["port"] for d in devices if d["native_id"] == "Other")
+        del os.environ["DEVLEASE_FAKE_FILE"]
+        avds = Path(self.env["ANDROID_AVD_HOME"])
+        avds.mkdir()
+        for d in devices:
+            (avds / (d["native_id"] + ".ini")).touch()
+        def adb(cmd, **kwargs):
+            if cmd[1] == "devices":
+                output = f"List of devices attached\nemulator-{port}\tdevice\n"
+            elif cmd[3:] == ["emu", "avd", "name"]:
+                output = pixel["native_id"] + "\nOK\n"
+            else:
+                self.assertEqual(cmd[3:], ["emu", "kill"])
+                # Keep the actual inherited locks alive after the sender exits.
+                child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                         stdin=subprocess.PIPE, pass_fds=kwargs["pass_fds"])
+                self.addCleanup(child.communicate, timeout=3)
+                raise subprocess.TimeoutExpired(cmd, 30)
+            return subprocess.CompletedProcess(cmd, 0, output, "")
+
+        with patch("subprocess.run", side_effect=adb):
+            self.scan(0, "android")
+            self.scan(3601, "android")
+        for device in devices:
+            with pool.device_lock(device["id"]) as fd:
+                self.assertIsNone(fd, device["native_id"])
+
+    def test_manual_android_port_rechecks_avd_before_kill_and_ignores_non_emulators(self):
+        del os.environ["DEVLEASE_FAKE_FILE"]
+        avds = Path(self.env["ANDROID_AVD_HOME"])
+        avds.mkdir()
+        (avds / "Pixel.ini").touch()
+        killed = []
+        def adb(cmd, **kwargs):
+            if cmd[1] == "devices":
+                return subprocess.CompletedProcess(cmd, 0, "List of devices attached\nemulator-5566\tdevice\n"
+                                                   "emulator-5558\toffline\nphysical\tdevice\n", "")
+            self.assertEqual(cmd[1:3], ["-s", "emulator-5566"])
+            if cmd[3:] == ["emu", "avd", "name"]:
+                return subprocess.CompletedProcess(cmd, 0, next(names) + "\nOK\n", "")
+            if cmd[3:] == ["emu", "kill"]:
+                killed.append(cmd[2])
+                return subprocess.CompletedProcess(cmd, 0, "OK", "")
+            self.assertEqual(cmd[3:], ["get-state"])
+            return subprocess.CompletedProcess(cmd, 1, "", "error: device 'emulator-5566' not found")
+        names = iter(["Pixel", "Pixel", "Other_AVD", "Pixel", "Pixel"])
+        with patch("subprocess.run", side_effect=adb):
+            self.scan(0, "android")
+            self.scan(3601, "android")
+            self.assertEqual(killed, [])
+            self.scan(3661, "android")
+            self.assertEqual(killed, ["emulator-5566"])
+
+
 class Metrics(Base):
     def test_shared_sample_uses_one_process_list_and_refreshes_disk_less_often(self):
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
         from devlease import system
         udid = "01234567-89AB-CDEF-0123-456789ABCDEF"
         commands = []
@@ -2048,6 +2229,54 @@ class Web(Base):
         except urllib.error.HTTPError as e:
             with e:
                 return e.code, json.loads(e.read())
+
+    def test_memory_refresh_interval_changes_live_without_delaying_disk_or_registry(self):
+        from devlease import system
+        config = Path.home() / ".devlease" / "config.yaml"
+        config.parent.mkdir()
+        config.write_text("idle_shutdown_minutes: 90\nmemory_refresh_seconds: 60  # shared across tabs\n")
+        def state():
+            return json.loads(self.get("/api/state"))
+
+        with patch("time.monotonic", return_value=100) as clock, \
+                patch.object(system, "memory", return_value={"total": 1024, "used": 100}) as ram, \
+                patch.object(system, "processes", return_value=({"UDID-PAD": 50}, [{"name": "a", "rss": 50}])) as ps, \
+                patch.object(system.shutil, "disk_usage") as disk:
+            disk.return_value.total, disk.return_value.free = 2048, 1024
+            first = state()
+            self.acquire("--device", "UDID-PAD")
+            ram.return_value = {"total": 1024, "used": 200}
+            ps.return_value = {"UDID-PAD": 150}, [{"name": "b", "rss": 150}]
+            disk.return_value.free = 512
+            clock.return_value = 130
+            cached = state()
+            self.assertTrue(any(d["lease"] for d in cached["devices"]))
+            self.assertEqual(cached["memory"]["disk_free"], 512)
+            self.assertEqual(cached["memory"]["used"], 100)
+            self.assertEqual(cached["device_memory"], first["device_memory"])
+            self.assertEqual(cached["top"], first["top"])
+            config.write_text("memory_refresh_seconds: 30\nidle_shutdown_minutes: 90\n")
+            fresh = state()
+            self.assertEqual(fresh["memory"]["used"], 200)
+            self.assertEqual(fresh["device_memory"], {"UDID-PAD": 150})
+            self.assertEqual(fresh["top"], [{"name": "b", "rss": 150}])
+
+    def test_invalid_memory_intervals_keep_the_dashboard_available_at_default_rate(self):
+        from devlease import system
+        config = Path.home() / ".devlease" / "config.yaml"
+        config.parent.mkdir()
+        with patch("time.monotonic", return_value=100) as clock, \
+                patch.object(system, "memory", return_value={"total": 1024, "used": 100}) as ram:
+            self.get("/api/state")
+            for value in ("0", "-1", "3.5", "1\nmemory_refresh_seconds: 2"):
+                with self.subTest(value=value):
+                    config.write_text(f"memory_refresh_seconds: {value}\n")
+                    before = ram.return_value["used"]
+                    ram.return_value = {"total": 1024, "used": before + 1}
+                    clock.return_value += 4
+                    self.assertEqual(json.loads(self.get("/api/state"))["memory"]["used"], before)
+                    clock.return_value += 1
+                    self.assertEqual(json.loads(self.get("/api/state"))["memory"]["used"], before + 1)
 
     def test_state_polling_neither_reaps_nor_waits_for_a_registry_writer(self):
         lease = self.acquire("--device", "UDID-PAD", ttl=".1s")

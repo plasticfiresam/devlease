@@ -181,6 +181,11 @@ commands and unfinished startup before reassignment. Deferred cleanup preserves 
 in `cleanup_shutdown`; it cannot cancel shutdown already in progress. Repeating an old release
 never shuts down a newer lease.
 
+`--keep-booted` does not reserve the device. While `devlease serve` runs, it shuts down
+booted pool devices after more than 60 minutes without a lease by default, including manual
+launches. IDE activity and screen input do not count. Keep a valid lease throughout work.
+The service reads `idle_shutdown_minutes` from `~/.devlease/config.yaml` (0 disables idle shutdown).
+
 `CLEANUP_PENDING` means the device stays unavailable. `release` exits 1 and its JSON includes
 `cleanup_pending` and `cleanup_error`; `status --json` keeps this record in `.devices[].lease`
 even though `released_at` is set. Fix the reported backend failure, confirm any hung call has

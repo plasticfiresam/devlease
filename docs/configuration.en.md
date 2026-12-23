@@ -5,8 +5,42 @@
 Upgrade the CLI and service together. Restart the service after upgrading: older processes
 do not respect the shared delay between failed shutdown attempts.
 
-Settings apply to all clients sharing a registry. Changes are stored in SQLite.
-Show all values, read one setting and change it:
+## Idle shutdown
+
+`devlease serve` checks devices about once a minute, even with the dashboard closed. It shuts
+down iOS simulators and Android emulators in the pool after **more than an hour running without
+a lease**. This includes manual launches and `release --keep-booted`. IDE activity and screen
+input do not reset the timer. Hold an active lease to keep a device running.
+
+Timing starts when the service first sees a booted, unleased device. A new lease, an observed
+stop or a service restart resets the timer. Normal release and lease expiry still trigger
+immediate shutdown.
+
+Set the interval in whole minutes in `~/.devlease/config.yaml`. Both settings are optional:
+
+```yaml
+idle_shutdown_minutes: 90
+memory_refresh_seconds: 15
+```
+
+Set `idle_shutdown_minutes: 0` to disable idle shutdown. The default is 60 minutes. Comments
+(`#`) can occupy a line or follow the value after a space. The service reads the file on
+every scan. If the idle setting is invalid, it skips idle shutdown and logs the reason.
+
+## Memory monitoring
+
+`memory_refresh_seconds` sets the minimum interval between samples in whole seconds, starting
+at 1. A missing or invalid value defaults to 5 seconds. All tabs share one sample of host
+memory, device memory and **Top processes**.
+
+The service samples on the first state request after the interval elapses. Configuration
+changes apply on the next request without a restart. A visible tab polls every 3 seconds;
+a shorter interval does not speed up polling. No requests means no sampling.
+
+## Registry settings
+
+These settings apply to all clients sharing a registry and are stored in SQLite.
+Show all registry values, read one setting and change it:
 
 ```sh
 devlease config
@@ -64,8 +98,9 @@ memory use across the whole machine.
 The visible page requests state three seconds after the last response. Polling pauses while
 the tab is hidden. On failure, the last snapshot stays visible with a warning.
 
-Tabs share one memory and process sample for five seconds. Disk usage is refreshed every 30 seconds,
-and devices are rescanned every minute. `Rescan devices` forces an immediate rescan.
+Disk usage refreshes on demand at most every 30 seconds, independently of the
+[memory interval](#memory-monitoring). Devices are rescanned every minute. `Rescan devices`
+forces an immediate rescan.
 
 Use `devlease serve --port 8080` to override the port for one session. On macOS, install the dashboard as a LaunchAgent instead of running it in the foreground:
 

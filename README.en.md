@@ -123,7 +123,11 @@ By default, you can lease two devices per platform at once for up to 30 minutes 
 Creating a ninth iOS simulator or a fifth Android emulator requires approval. With less than
 20 GB of free disk space, every new device needs approval.
 
-`devlease config` shows all settings. For example, to allow three concurrent iOS leases:
+While running, `devlease serve` shuts down booted pool devices after more than an hour without
+a lease, **including devices started manually**. Configure [idle shutdown](docs/configuration.en.md#idle-shutdown)
+and [memory sampling](docs/configuration.en.md#memory-monitoring) in `~/.devlease/config.yaml`.
+
+`devlease config` shows registry settings. For example, to allow three concurrent iOS leases:
 
 ```sh
 devlease config limit_ios 3

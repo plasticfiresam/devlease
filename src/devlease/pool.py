@@ -456,6 +456,10 @@ def attempt(con, waiter_id, spec: Spec, ttl: float, holder: str, pid: int | None
                          max(0, time.monotonic() - wait_started) if wait_started is not None else None,
                          json.dumps(context) if context else None)).lastrowid
                     event(con, lease_id, "acquired", at=now)
+                    # A dashboard can miss a whole lease while hidden. Keep one marker per
+                    # device instead of scanning retained history on every state read.
+                    con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                                (f"last_lease_{d['id']}", str(lease_id)))
                     con.execute("DELETE FROM waiters WHERE id=?", (waiter_id,))
                     return lease_view(con, lease_id), waiter_id, ended
         return None, waiter_id, ended
@@ -564,18 +568,23 @@ def requests(con):
 
 def state(con) -> dict:
     """Read one consistent registry snapshot, without reaping or starting cleanup."""
+    from . import controls
     with snapshot(con):
         now = time.time()
+        runtime = {kind: controls.cached(con, kind) for kind in KINDS}
         devices = []
         rows = con.execute(
-            "SELECT d.*, l.id AS lease_id, l.holder, l.pid, l.note, l.acquired_at, l.expires_at, "
+            "SELECT d.*, CAST(last.value AS INTEGER) AS last_lease_id, "
+            "l.id AS lease_id, l.holder, l.pid, l.note, l.acquired_at, l.expires_at, "
             "l.released_at, l.end_reason, l.pid_start, l.run_owner, l.cleanup_pending, l.cleanup_shutdown, "
             "l.cleanup_error, l.wait_seconds, l.context FROM devices d LEFT JOIN ("
             "SELECT device_id, MAX(id) AS lease_id FROM leases WHERE released_at IS NULL OR cleanup_pending=1 "
             "GROUP BY device_id) busy ON busy.device_id=d.id LEFT JOIN leases l ON l.id=busy.lease_id "
+            "LEFT JOIN settings last ON last.key='last_lease_' || d.id "
             "WHERE d.present=1 ORDER BY d.kind, d.name")
         for row in rows:
-            device = {k: row[k] for k in ("id", "kind", "native_id", "name", "profile", "os", "port", "present")}
+            device = {k: row[k] for k in ("id", "kind", "native_id", "name", "profile", "os", "port",
+                                          "present", "last_lease_id")}
             device["serial"] = backends.get(row["kind"]).serial(device)
             lease = None
             if row["lease_id"] is not None:
@@ -584,6 +593,11 @@ def state(con) -> dict:
                                              "cleanup_error", "wait_seconds", "context")}
                 lease.update(id=row["lease_id"], device_id=row["id"], cleanup_pending=bool(row["cleanup_pending"]))
             device["lease"] = lease
+            device["runtime"] = controls.view(runtime[row["kind"]], row["native_id"], now)
+            device["runtime"]["serial"] = (
+                f"emulator-{device['runtime']['port']}" if row["kind"] == "android"
+                and device["runtime"]["state"] == "running" else
+                row["native_id"] if row["kind"] == "ios" and device["runtime"]["state"] == "running" else None)
             devices.append(device)
         return {
             "now": now,

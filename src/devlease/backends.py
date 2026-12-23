@@ -250,7 +250,7 @@ class OwnedProcess:
         return result
 
 
-def _run(cmd, timeout=120, input=None, *, lock_fds=(), already_stopped=None):
+def _run(cmd, timeout=120, input=None, *, lock_fds=(), already_stopped=None, text=True):
     """Run a bounded backend command inheriting every protected device lock.
 
     An Android console port may belong to a different registry entry than
@@ -259,7 +259,7 @@ def _run(cmd, timeout=120, input=None, *, lock_fds=(), already_stopped=None):
     matching ``already_stopped``; other failures raise BackendError.
     """
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input,
+        out = subprocess.run(cmd, capture_output=True, text=text, timeout=timeout, input=input,
                              pass_fds=lock_fds)
     except OSError as e:
         raise BackendError(f"could not execute {cmd[0]}: {e}") from e
@@ -293,6 +293,24 @@ def ios_profile(name: str) -> str:
     return "tablet" if name.startswith("iPad") else "phone"
 
 
+def valid_app_id(app_id):
+    return (isinstance(app_id, str) and len(app_id) <= 255 and
+            re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*)+", app_id) is not None)
+
+
+def validate_app_id(app_id):
+    if not valid_app_id(app_id):
+        raise BackendError("malformed application ID")
+    return app_id
+
+
+def removable(apps, app_id):
+    validate_app_id(app_id)
+    matches = [app for app in apps if app["id"] == app_id]
+    if len(matches) != 1 or matches[0]["type"] != "user":
+        raise BackendError("only a currently installed user app may be uninstalled; system/unknown apps are protected")
+
+
 class IOS:
     kind = "ios"
 
@@ -302,7 +320,7 @@ class IOS:
         Keep shutdown and transitional devices in the pool, but only treat an
         explicit Booted state as evidence for the service's idle timer.
         """
-        data = json.loads(_run(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+        data = json.loads(_run(["xcrun", "simctl", "list", "devices", "available", "-j"], timeout=10))
         found = []
         for runtime, devices in data["devices"].items():
             m = re.search(r"\.iOS-(\d+)-(\d+)", runtime)
@@ -310,6 +328,7 @@ class IOS:
                 continue
             for d in devices:
                 found.append({"native_id": d["udid"], "name": d["name"], "booted": d.get("state") == "Booted",
+                              "runtime_state": "off" if d.get("state") == "Shutdown" else "unknown",
                               "profile": ios_profile(d["name"]), "os": f"{m[1]}.{m[2]}"})
         return found
 
@@ -335,6 +354,37 @@ class IOS:
 
     def serial(self, device):
         return device["native_id"]
+
+    def list_apps(self, device, *, lock_fds=(), timeout=20):
+        import plistlib
+        deadline = time.monotonic() + timeout
+        output = _run(["xcrun", "simctl", "listapps", device["native_id"]],
+                      timeout=timeout, lock_fds=lock_fds, text=False)
+        try:
+            data = plistlib.loads(output if isinstance(output, bytes) else output.encode())
+        except plistlib.InvalidFileException:
+            # simctl versions that emit OpenStep plists need the platform parser.
+            source = output.decode() if isinstance(output, bytes) else output
+            xml = _run(["plutil", "-convert", "xml1", "-o", "-", "--", "-"], input=source,
+                       timeout=max(.001, deadline - time.monotonic()), lock_fds=lock_fds)
+            data = plistlib.loads(xml.encode())
+        if not isinstance(data, dict):
+            raise BackendError("invalid simctl application inventory")
+        apps = []
+        for app_id, info in data.items():
+            if not isinstance(info, dict):
+                raise BackendError("invalid simctl application metadata")
+            app_type = {"User": "user", "System": "system"}.get(info.get("ApplicationType"), "unknown")
+            name = info.get("CFBundleDisplayName") or info.get("CFBundleName")
+            apps.append({"id": app_id, "name": name if isinstance(name, str) else None, "type": app_type})
+        return sorted(apps, key=lambda a: a["id"])
+
+    def uninstall_app(self, device, app_id, *, lock_fds=(), timeout=30):
+        deadline = time.monotonic() + timeout
+        validate_app_id(app_id)
+        removable(self.list_apps(device, lock_fds=lock_fds, timeout=min(20, timeout)), app_id)
+        _run(["xcrun", "simctl", "uninstall", device["native_id"], app_id],
+             timeout=max(.001, deadline - time.monotonic()), lock_fds=lock_fds)
 
     def create(self, name, profile, os_version, image=""):
         types = json.loads(_run(["xcrun", "simctl", "list", "devicetypes", "-j"]))["devicetypes"]
@@ -406,19 +456,44 @@ class Android:
         intersects the results with the pool and shutdown verifies the name
         again before issuing a kill.
         """
+        self.observation = {}
         if not inventory:
             return []
         adb = sdk_tool("platform-tools", "adb")
         listing = _run([adb, "devices"], timeout=3)
+        if not listing.startswith("List of devices attached"):
+            raise BackendError("invalid adb device inventory")
+        deadline = time.monotonic() + 10
+        transports = re.findall(r"^emulator-([0-9]+)[ \t]+(\S+)", listing, re.M)
+        uncertain = any(state != "device" for _, state in transports)
         running = []
-        for port in re.findall(r"^emulator-([0-9]+)[ \t]+device\b", listing, re.M):
+        duplicates = set()
+        for port, state in transports:
+            if state != "device":
+                continue
             try:
-                name = self._avd_name(adb, f"emulator-{port}", 3)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BackendError("emulator identity discovery budget exceeded")
+                name = self._avd_name(adb, f"emulator-{port}", min(3, remaining))
+                if not name:
+                    raise BackendError("empty emulator identity")
             except BackendError as e:
                 print(f"devlease: cannot identify emulator-{port}: {e}", file=sys.stderr)
+                uncertain = True
                 continue
+            if any(n == name for n, _ in running):
+                duplicates.add(name)
             running.append((name, int(port)))
-        return running
+        ports = dict(running)
+        self.observation = {
+            d["native_id"]: {"state": "unknown" if d["native_id"] in duplicates else
+                            "running" if d["native_id"] in ports else "unknown" if uncertain else "off",
+                            "port": ports.get(d["native_id"]),
+                            "error": "Offline or unidentified emulator" if uncertain and d["native_id"] not in ports
+                                     else "Multiple emulators have this AVD identity" if d["native_id"] in duplicates else None}
+            for d in inventory}
+        return [(n, p) for n, p in running if n not in duplicates]
 
     def _avd_name(self, adb, serial, timeout, lock_fds=(), absent=None):
         """Read the console's first response line, excluding the trailing OK.
@@ -518,6 +593,57 @@ class Android:
         while not serial_absent():
             time.sleep(min(.1, max(0, deadline - time.monotonic())))
 
+    def _app_target(self, device, deadline, lock_fds):
+        """Pin app reads and deletion to one connection, not a reusable console port."""
+        adb = sdk_tool("platform-tools", "adb")
+        serial = self.serial(device)
+
+        def transport():
+            listing = _run([adb, "devices", "-l"], lock_fds=lock_fds,
+                           timeout=max(.001, min(3, deadline - time.monotonic())))
+            ids = re.findall(rf"^{re.escape(serial)}[ \t]+device[ \t]+.*?\btransport_id:([1-9]\d*)\b",
+                             listing, re.M)
+            if len(ids) != 1:
+                raise BackendError(f"{serial}: cannot identify a unique online adb transport")
+            return ids[0]
+
+        connection = transport()
+        self._verify_avd(adb, device, deadline, lock_fds)
+        if transport() != connection:
+            raise BackendError(f"{serial}: adb transport changed during AVD verification")
+        return [adb, "-t", connection]
+
+    def list_apps(self, device, *, lock_fds=(), timeout=20):
+        deadline = time.monotonic() + timeout
+        target = self._app_target(device, deadline, lock_fds)
+        return self._packages(target, deadline, lock_fds)
+
+    def _packages(self, target, deadline, lock_fds):
+        def packages(flag=None):
+            command = [*target, "shell", "pm", "list", "packages"]
+            if flag:
+                command.append(flag)
+            output = _run(command, timeout=max(.001, deadline - time.monotonic()), lock_fds=lock_fds)
+            lines = [line.strip() for line in output.splitlines() if line.strip()]
+            if any(not re.fullmatch(r"package:[A-Za-z0-9_.]+", line) for line in lines):
+                raise BackendError("invalid Android application inventory")
+            return {line.removeprefix("package:") for line in lines}
+
+        all_apps, system, user = packages(), packages("-s"), packages("-3")
+        return [{"id": app_id, "name": None,
+                 "type": "system" if app_id in system else "user" if app_id in user else "unknown"}
+                for app_id in sorted(all_apps)]
+
+    def uninstall_app(self, device, app_id, *, lock_fds=(), timeout=30):
+        validate_app_id(app_id)
+        deadline = time.monotonic() + timeout
+        target = self._app_target(device, deadline, lock_fds)
+        removable(self._packages(target, deadline, lock_fds), app_id)
+        output = _run([*target, "uninstall", app_id],
+                      timeout=max(.001, deadline - time.monotonic()), lock_fds=lock_fds)
+        if output.strip() != "Success":
+            raise BackendError(f"Android uninstall failed: {output.strip() or 'empty response'}")
+
     def create(self, name, profile, api, image=""):
         arch = "arm64-v8a" if platform.machine() == "arm64" else "x86_64"
         package = image or f"system-images;android-{api};google_apis;{arch}"
@@ -574,23 +700,68 @@ class Fake:
                     running.add(name)
                 elif action == "shutdown":
                     running.discard(name)
-        return [(d["native_id"], d.get("port")) for d in inventory if d["native_id"] in running]
+        if self._data().get("runtime_error"):
+            raise BackendError(self._data()["runtime_error"])
+        ports = {d["native_id"]: d.get("running_port", d.get("port")) for d in inventory}
+        runtime = self.path.with_suffix(".runtime")
+        if runtime.exists():
+            for line in runtime.read_text().splitlines():
+                kind, name, port = json.loads(line)
+                if kind == self.kind:
+                    ports[name] = port
+        self.observation = {
+            d["native_id"]: {"state": "unknown" if self.kind == "android" and d["native_id"] in running
+                            and ports[d["native_id"]] is None else
+                            "running" if d["native_id"] in running else d.get("runtime_state", "off"),
+                            "port": ports[d["native_id"]] if d["native_id"] in running else None,
+                            "error": None}
+            for d in inventory}
+        return [(name, item["port"]) for name, item in self.observation.items() if item["state"] == "running"]
 
     def boot(self, device, *, lock_fd=None, timeout=300):
+        if self._data().get("boot_error"):
+            raise BackendError(self._data()["boot_error"])
+        with self.path.with_suffix(".runtime").open("a") as runtime:
+            runtime.write(json.dumps([self.kind, device["native_id"],
+                                      device["port"] if self.kind == "android" else None]) + "\n")
         self._log(f"boot {device['native_id']}")
 
     def shutdown(self, device, *, lock_fds=(), timeout=30):
+        if self._data().get("shutdown_error"):
+            raise BackendError(self._data()["shutdown_error"])
         self._log(f"shutdown {device['native_id']}")
 
     def idle_ports(self, ports):
         return ports.difference(self._data().get("busy_ports", []))
 
     def verify_assignment(self, device):
+        running = self.running_devices(self.list_devices())
+        if (device["native_id"], device["port"]) in running:
+            return
         if device["port"] not in self.idle_ports({device["port"]}):
             raise BackendError("emulator port in use by another AVD")
 
     def serial(self, device):
         return f"emulator-{device['port']}" if self.kind == "android" else device["native_id"]
+
+    def list_apps(self, device, *, lock_fds=(), timeout=20):
+        data = self._data()
+        if data.get("apps_error"):
+            raise BackendError(data["apps_error"])
+        apps = data.get("apps", {}).get(device["native_id"], [])
+        removed = set()
+        log = self.path.with_suffix(".log")
+        if log.exists():
+            prefix = f"uninstall {device['native_id']} "
+            removed = {line.removeprefix(prefix) for line in log.read_text().splitlines() if line.startswith(prefix)}
+        return [dict(id=a["id"], name=a.get("name"), type=a.get("type", "unknown"))
+                for a in apps if a["id"] not in removed]
+
+    def uninstall_app(self, device, app_id, *, lock_fds=(), timeout=30):
+        removable(self.list_apps(device, lock_fds=lock_fds, timeout=timeout), app_id)
+        if self._data().get("uninstall_error"):
+            raise BackendError(self._data()["uninstall_error"])
+        self._log(f"uninstall {device['native_id']} {app_id}")
 
     def create(self, name, profile, os_version, image=""):
         data = self._data()

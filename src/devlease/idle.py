@@ -9,7 +9,7 @@ import sys
 import time
 from contextlib import ExitStack
 
-from . import backends, pool, service_config
+from . import backends, controls, pool, service_config
 from .db import snapshot, tx
 
 
@@ -40,6 +40,7 @@ class Monitor:
     def __init__(self):
         self.since = {}
         self.last_lease = None
+        self.manual_boots = {}
 
     def scan(self, con, kind):
         """Register the current inventory, check idle devices and return the next scan time.
@@ -54,14 +55,11 @@ class Monitor:
         still eligible. Discovery, configuration and registry errors propagate
         to the worker, which discards this monitor rather than trust stale data.
         """
-        backend = backends.get(kind)
-        inventory = backend.list_devices()
-        due = pool.register_devices(con, backend, inventory)
+        backend, due, running = controls.refresh(con, kind)
         previous, self.since = self.since, {}
         timeout = service_config.idle_shutdown_seconds()
         if not timeout:
             return due
-        running = backend.running_devices(inventory)
         if not running:
             self.last_lease = None
             return due
@@ -70,6 +68,9 @@ class Monitor:
                 "SELECT id, native_id, port FROM devices WHERE kind=? AND present=1", (kind,))}
             busy = _busy(con)
             changed = _leased_since(con, self.last_lease) if previous else set()
+            manual_boots = controls.manual_boots(con)
+            changed.update(i for i, stamp in manual_boots.items() if self.manual_boots.get(i) != stamp)
+            self.manual_boots = manual_boots
             self.last_lease = con.execute("SELECT COALESCE(MAX(id), 0) FROM leases").fetchone()[0]
         now = time.monotonic()
         for name, port in running:
@@ -109,11 +110,15 @@ class Monitor:
                 ids = {r[0] for r in con.execute(
                     "SELECT id FROM devices WHERE (id=? AND present=1) OR (kind='android' AND port=? AND id!=?)",
                     (device["id"], port, device["id"]))}
-                if device["id"] not in ids or ids & (_busy(con) | _leased_since(con, self.last_lease)):
+                starts = controls.manual_boots(con)
+                if (device["id"] not in ids or ids & (_busy(con) | _leased_since(con, self.last_lease))
+                        or starts.get(device["id"]) != self.manual_boots.get(device["id"])):
                     return False
                 fds = tuple(locks.enter_context(pool.device_lock(i)) for i in ids)
                 if None in fds or any(backends.owned_busy(i) for i in ids):
                     return False
             backend.shutdown({"native_id": device["native_id"], "port": port}, lock_fds=fds)
+            controls.update_runtime(con, dict(device, kind=backend.kind),
+                                    {"state": "off", "port": None, "error": None})
             print(f"devlease: shut down idle {backend.kind} device {device['native_id']}", flush=True)
             return True

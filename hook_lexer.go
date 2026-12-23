@@ -128,6 +128,117 @@ func hookCommands(command string, visit func([]string, byte) bool) {
 	visit(words, 0)
 }
 
+// Only unescaped references in double quotes expand in the calling shell.
+// Leave escaped references for the child, where assignments may differ.
+func hookShellText(word string, parent map[string]string) string {
+	if len(word) < 2 || word[len(word)-1] != word[0] {
+		return word
+	}
+	if word[0] == '\'' {
+		return word[1 : len(word)-1]
+	}
+	if word[0] != '"' {
+		return word
+	}
+	word = word[1 : len(word)-1]
+	if !strings.ContainsAny(word, `\$`) {
+		return word
+	}
+	var text strings.Builder
+	text.Grow(len(word))
+	for i := 0; i < len(word); i++ {
+		if name, end := hookVariable(word, i); end > i {
+			// Preserve punctuation in display names. The child's quoting
+			// determines word boundaries. Do not recursively expand variables
+			// or command substitutions supplied by a variable.
+			if value, known := parent[name]; known && !strings.ContainsAny(value, "$`") {
+				text.WriteString(value)
+			} else {
+				text.WriteString(word[i:end])
+			}
+			i = end - 1
+			continue
+		}
+		if word[i] == '\\' && i+1 < len(word) && strings.ContainsRune("$`\"\\\n", rune(word[i+1])) {
+			i++
+			if word[i] == '\n' {
+				continue
+			}
+		}
+		text.WriteByte(word[i])
+	}
+	return text.String()
+}
+
+// Inspect substitutions without treating literal single-quoted arguments as
+// shell programs. Their contents are parsed only when passed to a shell's -c.
+// Omit the substitution from the returned shell source: its output is
+// unknown, and parsing its body again in the child's scope would be wrong.
+func hookSubstitutions(text string, visit func(string)) string {
+	var result strings.Builder
+	start := 0
+	consume := func(i, end int, body string) {
+		visit(body)
+		result.WriteString(text[start:i])
+		result.WriteByte(' ')
+		start = end
+	}
+	quoted := false
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '\\':
+			i++
+		case '\'':
+			if !quoted {
+				if end := hookQuotedEnd(text, i); end > i {
+					i = end - 1
+				}
+			}
+		case '"':
+			quoted = !quoted
+		case '`':
+			if end := hookQuotedEnd(text, i); end > i {
+				consume(i, end, text[i+1:end-1])
+				i = end - 1
+			}
+		case '$':
+			if i+1 < len(text) && text[i+1] == '(' {
+				if end := hookSubstitutionEnd(text, i+2); end > i+2 {
+					consume(i, end, text[i+2:end-1])
+					i = end - 1
+				}
+			}
+		}
+	}
+	if start == 0 {
+		return text
+	}
+	result.WriteString(text[start:])
+	return result.String()
+}
+
+func hookSubstitutionEnd(text string, start int) int {
+	depth := 1
+	for i := start; i < len(text); i++ {
+		switch text[i] {
+		case '\\':
+			i++
+		case '\'', '"', '`':
+			if end := hookQuotedEnd(text, i); end > i {
+				i = end - 1
+			}
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return start
+}
+
 func hookIgnoredEnd(s string, start int) int {
 	switch s[start] {
 	case ' ', '\t':
@@ -192,7 +303,7 @@ func hookWordEnd(s string, start int) int {
 word:
 	for i < len(s) {
 		switch s[i] {
-		case '\'', '"':
+		case '\'', '"', '`':
 			end := hookQuotedEnd(s, i)
 			if end == i {
 				break word
@@ -218,7 +329,7 @@ word:
 func hookQuotedEnd(s string, start int) int {
 	quote := s[start]
 	for i := start + 1; i < len(s); i++ {
-		if quote == '"' && s[i] == '\\' {
+		if quote != '\'' && s[i] == '\\' {
 			i++
 		} else if s[i] == quote {
 			return i + 1

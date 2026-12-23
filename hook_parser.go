@@ -1,6 +1,8 @@
 package main
 
 import (
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -30,7 +32,7 @@ type hookPlan struct {
 type hookPart struct {
 	words     []string
 	text      string
-	separator byte
+	targets   []string
 	creation  string
 	deviceUse bool
 }
@@ -40,17 +42,51 @@ func hookParse(command string) hookPlan {
 		return hookPlan{relevant: true, probe: true}
 	}
 	var plan hookPlan
-	hookCommands(command, func(words []string, separator byte) bool {
-		text := strings.Join(words, " ")
-		part := hookPart{words: words, text: text, separator: separator}
-		if name := hookExecutable(words); len(words) != 0 && name != "devlease" {
-			part.creation, part.deviceUse = hookCreation(text), hookHasUse(name, text)
+	plan.parse(command, make(map[string]string))
+	return plan
+}
+
+// A shell script or substitution inherits bindings but cannot change the
+// caller's scope. Keep its targets on the command that actually uses them.
+func (plan *hookPlan) nested(script string, prefix []string, parent map[string]string) {
+	child := maps.Clone(parent)
+	for i, word := range prefix {
+		if hookAssignmentEnd(word) >= 0 {
+			hookAssignments(prefix[i:i+1], child)
 		}
-		plan.relevant = plan.relevant || part.creation != "" || part.deviceUse
-		plan.parts = append(plan.parts, part)
+	}
+	plan.parse(script, child)
+}
+
+func (plan *hookPlan) parse(script string, variables map[string]string) {
+	var parents []map[string]string
+	hookCommands(script, func(words []string, separator byte) bool {
+		if len(words) > 0 {
+			part := hookPart{words: words, text: strings.Join(words, " ")}
+			plan.classify(&part, variables)
+			if part.creation != "" || part.deviceUse {
+				hookVariables(part.text, func(name string) {
+					if target, ok := variables[name]; ok {
+						part.targets = append(part.targets, target)
+					}
+				})
+				plan.parts = append(plan.parts, part)
+				plan.relevant = true
+			}
+			hookAssignments(words, variables)
+		}
+		switch separator {
+		case '(':
+			parents = append(parents, variables)
+			variables = maps.Clone(variables)
+		case ')':
+			if n := len(parents); n > 0 {
+				variables = parents[n-1]
+				parents = parents[:n-1]
+			}
+		}
 		return true
 	})
-	return plan
 }
 
 // hookCheck evaluates the already parsed plan without I/O. Assignments persist
@@ -66,27 +102,9 @@ func hookCheck(plan hookPlan, devices []hookDevice) string {
 			}
 		}
 	}
-	scopes := []map[string]string{{}}
 	for _, part := range plan.parts {
-		if len(part.words) > 0 {
-			variables := scopes[len(scopes)-1]
-			if reason := hookCheckPart(part, variables, blocked, devices); reason != "" {
-				return reason
-			}
-			hookAssignments(part.words, variables)
-		}
-		switch part.separator {
-		case '(':
-			parent := scopes[len(scopes)-1]
-			child := make(map[string]string, len(parent))
-			for key, value := range parent {
-				child[key] = value
-			}
-			scopes = append(scopes, child)
-		case ')':
-			if len(scopes) > 1 {
-				scopes = scopes[:len(scopes)-1]
-			}
+		if reason := hookCheckPart(part, blocked, devices); reason != "" {
+			return reason
 		}
 	}
 	return ""
@@ -99,12 +117,9 @@ func (d hookDevice) names() []string {
 	return []string{d.nativeID, d.name}
 }
 
-func hookCheckPart(part hookPart, variables map[string]string, blocked map[string]bool, devices []hookDevice) string {
+func hookCheckPart(part hookPart, blocked map[string]bool, devices []hookDevice) string {
 	if part.creation != "" {
 		return hookCreationReason(part.creation)
-	}
-	if !part.deviceUse {
-		return ""
 	}
 	idle := make(map[string]bool)
 	foreign := false
@@ -122,11 +137,9 @@ func hookCheckPart(part hookPart, variables map[string]string, blocked map[strin
 		add(strings.Trim(word, `"'`))
 	}
 	hookTokens(part.text, func(r rune) bool { return hookWordRune(r) || r == '.' || r == ':' || r == '-' }, add)
-	hookVariables(part.text, func(name string) {
-		if value, ok := variables[name]; ok {
-			add(value)
-		}
-	})
+	for _, target := range part.targets {
+		add(target)
+	}
 	if foreign {
 		return "LEASE_NOT_OWNED: cannot verify ownership of the active device lease. " +
 			"Use devlease status --json and run device work inside your own devlease run --boot."
@@ -137,24 +150,70 @@ func hookCheckPart(part hookPart, variables map[string]string, blocked map[strin
 	return hookUnleased(idle, devices)
 }
 
-// Only the executable can exempt a devlease command. Keep the original
-// words for assignment scope, including a standalone list of assignments.
-func hookExecutable(words []string) string {
-	for _, word := range words {
-		if hookAssignmentEnd(word) >= 0 {
-			// A substitution runs before the prefixed executable.
-			if strings.Contains(word, "$(") || strings.ContainsRune(word, '`') {
-				return ""
-			}
+func hookCommandName(word string) string {
+	word = strings.Trim(word, `"'`)
+	return word[strings.LastIndexByte(word, '/')+1:]
+}
+
+// Unwrap only command launchers, never arbitrary arguments that happen to name
+// an SDK. Option operands and timeout's duration precede the real executable.
+func hookCommandWords(words []string) []string {
+	for len(words) > 0 {
+		if hookAssignmentEnd(words[0]) >= 0 {
+			words = words[1:]
 			continue
 		}
-		word = strings.Trim(word, `"'`)
-		name := word[strings.LastIndexByte(word, '/')+1:]
-		if name != "env" && name != "command" && name != "exec" {
-			return name
+		switch words[0] {
+		case "if", "then", "elif", "else", "while", "until", "do", "!", "{":
+			words = words[1:]
+			continue
+		}
+		name := hookCommandName(words[0])
+		options, wrapper := hookWrapperOptions[name]
+		if !wrapper {
+			return words
+		}
+		words = hookSkipOptions(name, words[1:], options)
+		if (name == "timeout" || name == "gtimeout") && len(words) > 0 {
+			words = words[1:]
 		}
 	}
-	return ""
+	return nil
+}
+
+// Keys are launchers; values are the options that consume another word.
+var hookWrapperOptions = map[string][]string{
+	"env":      {"-u", "--unset", "-C", "--chdir"},
+	"sudo":     {"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "--close-from", "-T", "--command-timeout", "-R", "--chroot", "-D", "--chdir"},
+	"timeout":  {"-s", "--signal", "-k", "--kill-after"},
+	"gtimeout": {"-s", "--signal", "-k", "--kill-after"},
+	"nice":     {"-n", "--adjustment"},
+	"time":     {"-f", "--format", "-o", "--output"},
+	"stdbuf":   {"-i", "--input", "-o", "--output", "-e", "--error"},
+	"exec":     {"-a"},
+	"xcrun":    {"--sdk", "-sdk", "--toolchain", "-toolchain"},
+	"command":  nil, "nohup": nil, "setsid": nil, "fvm": nil,
+}
+
+func hookSkipOptions(name string, words, values []string) []string {
+	for len(words) > 0 {
+		option := strings.Trim(words[0], `"'`)
+		if option == "--" {
+			return words[1:]
+		}
+		if !strings.HasPrefix(option, "-") {
+			break
+		}
+		words = words[1:]
+		flag, _, attached := strings.Cut(option, "=")
+		if name == "command" && strings.ContainsAny(flag, "vV") {
+			return nil // command -v/-V reports availability without executing.
+		}
+		if !attached && slices.Contains(values, flag) && len(words) > 0 {
+			words = words[1:]
+		}
+	}
+	return words
 }
 
 func hookCreation(part string) string {
@@ -210,41 +269,74 @@ func hookSequence(s string, words ...string) bool {
 	return false
 }
 
-// Generic verbs and short flags are common in unrelated builds. Require
-// a device tool or a device-specific selector in the same shell part.
-func hookHasUse(name, part string) bool {
+// Classify the executable and its arguments separately. Shell scripts and
+// executable substitutions are commands too; quoted search text is not.
+func (plan *hookPlan) classify(part *hookPart, variables map[string]string) {
+	words := part.words
+	command := hookCommandWords(words)
+	script := -1
+	if len(command) > 0 {
+		name := hookCommandName(command[0])
+		switch name {
+		case "devlease":
+			// A substitution in a launcher or assignment runs before devlease.
+			words = words[:len(words)-len(command)]
+			part.text = strings.Join(words, " ")
+		case "sh", "bash", "zsh", "dash", "ksh", "ash":
+			if i := hookShellScript(command); i >= 0 {
+				script = len(words) - len(command) + i
+			}
+		default:
+			part.deviceUse = hookSDKUse(name, command[1:])
+		}
+	}
+	part.creation = hookCreation(part.text)
+	if script < 0 && !strings.Contains(part.text, "$(") && !strings.ContainsRune(part.text, '`') {
+		return
+	}
+	for i, word := range words {
+		// Expansions in the launcher run before temporary assignments take
+		// effect. The child sees those bindings only when parsing its script.
+		expanded := hookSubstitutions(word, func(body string) { plan.nested(body, nil, variables) })
+		if i == script {
+			plan.nested(hookShellText(expanded, variables), words[:len(words)-len(command)], variables)
+		}
+	}
+}
+
+// Return the script operand of -c, including combined flags such as -ec.
+func hookShellScript(command []string) int {
+	for i := 1; i+1 < len(command); i++ {
+		flag := strings.Trim(command[i], `"'`)
+		if !strings.HasPrefix(flag, "-") || flag == "--" {
+			break
+		}
+		if !strings.HasPrefix(flag, "--") && strings.ContainsRune(flag, 'c') {
+			return i + 1
+		}
+		if flag == "-o" || flag == "-O" {
+			i++
+		}
+	}
+	return -1
+}
+
+func hookSDKUse(name string, args []string) bool {
 	switch name {
-	case "adb", "scrcpy", "ios-deploy", "ideviceinstaller":
+	case "adb":
+		return !hookADBInfo(args)
+	case "scrcpy", "ios-deploy", "ideviceinstaller", "run-ios", "run-android":
 		return true
 	}
-	// Keep argument paths intact, even when some other argument is a
-	// substitution. Only executables get their directory stripped.
-	for fragment := range strings.FieldsFuncSeq(part, hookCommandBoundary) {
-		if hookDeviceFragment(name, fragment) {
-			return true
-		}
-	}
-	return false
-}
-
-func hookCommandBoundary(r rune) bool {
-	return r == '(' || r == ')' || r == '`' || r == ';' || r == '&' || r == '|' || r == '\n'
-}
-
-func hookDeviceFragment(name, fragment string) bool {
-	mobile := name == "flutter" || name == "xcodebuild" || name == "simctl" || name == "devicectl"
+	mobile := name == "flutter" || name == "xcodebuild" || name == "simctl" ||
+		name == "devicectl" || name == "emulator"
 	dynamic := strings.HasPrefix(name, "$")
-	command := true
 	var operation, short, serial bool
-	for token := range strings.FieldsFuncSeq(fragment, hookArgumentBoundary) {
-		if command {
-			token = token[strings.LastIndexByte(token, '/')+1:]
-			dynamic = dynamic || strings.HasPrefix(token, "$")
-		}
-		command = token == "-c" || token == "-lc" || token == "sudo" || token == "xcrun"
+	for _, word := range args {
+		// Treat each quoted argument as a unit. A search pattern containing
+		// an option is not itself an option passed to the executable.
+		token, _, _ := strings.Cut(strings.Trim(word, `"'`), "=")
 		switch token {
-		case "adb", "scrcpy", "ios-deploy", "ideviceinstaller", "simctl", "flutter", "xcodebuild", "emulator", "devicectl":
-			mobile = true
 		case "run-ios", "run-android", "-avd", "-destination", "--device-id", "--udid", "--device":
 			return true
 		case "-d", "-s":
@@ -259,8 +351,26 @@ func hookDeviceFragment(name, fragment string) bool {
 	return mobile && (operation || short) || short && (serial || dynamic)
 }
 
-func hookArgumentBoundary(r rune) bool {
-	return !hookWordRune(r) && r != '-' && r != '/' && r != '.' && r != '$'
+// Only the first adb operation can be informational. A remote shell argument
+// such as --help must never exempt the device operation that precedes it.
+func hookADBInfo(args []string) bool {
+	for len(args) > 0 {
+		arg := strings.Trim(args[0], `"'`)
+		args = args[1:]
+		switch arg {
+		case "version", "devices", "help", "--help":
+			return true
+		case "-s", "-t", "-H", "-P", "-L", "--one-device":
+			if len(args) > 0 {
+				args = args[1:]
+			}
+		default:
+			if !strings.HasPrefix(arg, "-") {
+				return false
+			}
+		}
+	}
+	return false
 }
 
 // hookAssignments records persistent assignments, not temporary command prefixes.

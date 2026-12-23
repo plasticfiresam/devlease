@@ -2129,7 +2129,8 @@ class Hook(Base):
         lease = json.loads(owner.stdout)
         self.env["DEVLEASE_LEASE"] = str(lease["lease"])
         for command in ("xcrun simctl boot UDID-PAD", "xcrun simctl shutdown UDID-PAD",
-                        "flutter run -d UDID-PAD", 'xcrun simctl boot "iPad Pro 11-inch (M5)"'):
+                        "flutter run -d UDID-PAD", 'xcrun simctl boot "iPad Pro 11-inch (M5)"',
+                        "timeout 60 /opt/bin/flutter run -d UDID-PAD"):
             with self.subTest(command=command):
                 result = self.hook(command)
                 self.assertEqual(result.returncode, 2, result.stderr)
@@ -2310,12 +2311,14 @@ class Hook(Base):
         (self.dir / "state").mkdir()
         (self.dir / "state" / "devlease.db").write_text("not a database")
         for command in ("go test ./...", "npm run build", "git push", "git pull", "go install ./...",
-                        "test -d build", "npm install", "git status -s", "echo run", "go test ./internal/adb"):
+                        "test -d build", "npm install", "git status -s", "echo run", "go test ./internal/adb",
+                        "go test -tags flutter ./...", "git grep 'flutter run'"):
             out = self.hook(command)
             self.assertEqual((out.returncode, out.stdout, out.stderr), (0, "", ""), command)
         for command in ("xcrun simctl create X Y Z", "go test ./... && xcrun simctl boot UDID-PAD",
                         "npm run build; adb -s emulator-5554 shell ls", "flutter run -d UDID-PAD",
                         "emulator -avd Pixel", "xcodebuild test -destination id=UDID-PAD",
+                        "timeout 60 /opt/bin/flutter run -d UDID-PAD",
                         'scrcpy -s emulator-5554', '"$ADB" -s emulator-5554 shell ls',
                         "echo 'test' && devlease status | adb -s emulator-5554 shell ls"):
             out = self.hook(command)

@@ -192,5 +192,5 @@ func hookProbeCommand(command string) bool {
 	if len(words) != 3 || words[1] != "hook" || words[2] != "probe" {
 		return false
 	}
-	return hookExecutable(words[:1]) == "devlease"
+	return hookAssignmentEnd(words[0]) < 0 && hookCommandName(words[0]) == "devlease"
 }

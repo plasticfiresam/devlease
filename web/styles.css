@@ -63,6 +63,7 @@ td:only-child { text-align: center; }
 .btn.primary:hover { background: #4736c5; }
 .notice { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 16px; padding: 12px 16px; border-radius: 8px; color: var(--destructive); background: color-mix(in srgb, currentColor 7%, var(--card)); overflow-wrap: anywhere; }
 .notice button { flex-shrink: 0; font-weight: 600; }
+.notice.success { color: var(--teal); }
 .violet { color: var(--primary); }
 .blue { color: var(--blue); }
 .teal, .ok { color: var(--teal); }
@@ -99,24 +100,30 @@ td:only-child { text-align: center; }
 .serial code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .serial:hover { color: var(--primary); }
 .devices { table-layout: fixed; }
-.devices th:nth-child(1) { width: 29%; }
-.devices th:nth-child(2) { width: 12%; }
-.devices th:nth-child(3) { width: 12%; }
-.devices th:nth-child(4) { width: 16%; }
-.devices th:nth-child(5) { width: 10%; }
-.devices th:nth-child(6) { width: 11%; }
-.devices th:nth-child(7) { width: 10%; }
+.devices th:nth-child(1) { width: 22%; }
+.devices th:nth-child(2) { width: 10%; }
+.devices th:nth-child(3), .devices th:nth-child(4) { width: 9%; }
+.devices th:nth-child(5) { width: 13%; }
+.devices th:nth-child(6), .devices th:nth-child(7) { width: 9%; }
+.devices th:nth-child(8) { width: 19%; }
+.devices :is(th,td):not(:first-child,:last-child) { padding-inline: 8px; }
+.device-actions .btn.small { padding-inline: 8px; }
+.device-actions button:disabled, .apps-popup button:disabled { cursor: not-allowed; }
+.device-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
+.apps-popup { width: min(660px, 94vw); overflow-y: auto; }
+.app-list { max-height: 48dvh; overflow-y: auto; }
 .devices td:not(.identity) { font-size: 13px; }
 .devices .status .bad { white-space: normal; }
 .devices .ram, .devices .remaining, .devices .platform { color: var(--muted-foreground); }
 table:not(.devices) { min-width: 690px; }
 table:not(.devices) td { min-width: 90px; max-width: 300px; }
-@media (max-width: 1023px) {
+@media (max-width: 1119px) {
   .devices thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .devices tbody tr { display: grid; align-items: center; gap: 8px 12px; padding: 16px 20px; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: 'name status' 'platform ram' 'holder holder' 'time action'; }
+  .devices tbody tr { display: grid; align-items: center; gap: 8px 12px; padding: 16px 20px; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: 'name power status' 'platform ram ram' 'holder holder holder' 'time action action'; }
   .devices tbody { border-top: 1px solid var(--border); }
-  .devices tr:has(.ok) { grid-template-areas: 'name status' 'platform ram'; }
-  .devices td { padding: 0; min-width: 0; }
+  .devices tr:has(.ok) { grid-template-areas: 'name power status' 'platform ram ram' 'action action action'; }
+  .devices td, .devices td:not(:first-child,:last-child) { padding: 0; min-width: 0; }
+  .devices .power { grid-area: power; }
   .devices td:only-child { grid-column: 1 / -1; }
   .devices .identity { grid-area: name; }
   .devices .platform { grid-area: platform; padding-left: 48px; }
@@ -125,7 +132,8 @@ table:not(.devices) td { min-width: 90px; max-width: 300px; }
   .devices .holder { grid-area: holder; }
   .devices .remaining { grid-area: time; }
   .devices .action { grid-area: action; }
-  .devices tr:has(.ok) :is(.action, .holder, .remaining) { display: none; }
+  .devices tr:has(.ok) :is(.holder, .remaining) { display: none; }
+  .devices tr:has(.ok) .device-actions { justify-content: flex-start; }
 }
 @media (max-width: 640px) {
   .metric { padding: 12px; }
@@ -139,7 +147,11 @@ table:not(.devices) td { min-width: 90px; max-width: 300px; }
   .panels button { gap: 4px; padding-inline: 0; font-size: 13px; }
   .panels button svg, .panels button:first-child span { display: none; }
   [data-slot=card-header], .devices tbody tr { padding: 14px; }
+  .devices tbody tr { gap: 8px 6px; grid-template-areas: 'name name name' 'platform power status' 'holder holder holder' 'time ram ram' 'action action action'; }
+  .devices tr:has(.ok) { grid-template-areas: 'name name name' 'platform power status' 'ram ram ram' 'action action action'; }
+  .devices tr:has(.ok) .ram:empty { display: none; }
   .devices .status .bad { max-width: 92px; }
+  .devices .platform { padding-left: 0; }
   .btn.small { min-height: 34px; }
 }
 @media (max-width: 380px) {

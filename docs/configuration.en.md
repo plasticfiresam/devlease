@@ -7,7 +7,7 @@ do not respect the shared delay between failed shutdown attempts.
 
 ## Idle shutdown
 
-`devlease serve` checks devices about once a minute, even with the dashboard closed. It shuts
+`devlease serve` checks devices about every 30 seconds, even with the dashboard closed. It shuts
 down iOS simulators and Android emulators in the pool after **more than an hour running without
 a lease**. This includes manual launches and `release --keep-booted`. IDE activity and screen
 input do not reset the timer. Hold an active lease to keep a device running.
@@ -91,6 +91,10 @@ The page only offers the fixed list of caches; it takes no path or command from 
 POSTs need a custom header and a local `Host`.
 
 In **Devices**, search by name, ID, holder or task, filter by platform and copy a serial.
+**Power** shows observed runtime separately from **Lease**. On Android, **Assigned** is the
+registry address; **Running** is the confirmed serial of a running emulator. Use **Start** or
+**Shut down** on a free device. **Apps** opens the [installed apps](cli.en.md#installed-apps)
+list with search and confirmed removal.
 **Queue** lists waiters, **Requests** lists device requests and **History** shows recent
 completed leases. Cache sizes load when you first open **Caches**. **Top processes** shows
 memory use across the whole machine.
@@ -99,8 +103,7 @@ The visible page requests state three seconds after the last response. Polling p
 the tab is hidden. On failure, the last snapshot stays visible with a warning.
 
 Disk usage refreshes on demand at most every 30 seconds, independently of the
-[memory interval](#memory-monitoring). Devices are rescanned every minute. `Rescan devices`
-forces an immediate rescan.
+[memory interval](#memory-monitoring). `Rescan devices` immediately refreshes inventory and power state.
 
 Use `devlease serve --port 8080` to override the port for one session. On macOS, install the dashboard as a LaunchAgent instead of running it in the foreground:
 

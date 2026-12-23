@@ -35,9 +35,156 @@ with make_server(0) as server:
 
 const now = 1800000000
 const device = { id: 8, name: 'Pixel 9', kind: 'android', os: '36', serial: 'emulator-5554', native_id: 'Pixel_9',
+  runtime: { state: 'running', serial: 'emulator-5566', port: 5566, checked_at: now },
   lease: { id: 13, holder: 'tester', expires_at: now + 600 } }
 const state = { now, memory: { used: 1, total: 4, disk_free: 2, disk_total: 4 }, device_memory: {}, top: [],
   limits: { limit_ios: 2, limit_android: 2, max_ttl: 1800 }, devices: [device], requests: [], waiters: [], history: [] }
+
+test('mobile free-device controls reflect runtime and leave a manual start free', async () => {
+  let runtime = { state: 'off' }
+  const posts = []
+  const page = await openDashboard(route => {
+    const req = route.request()
+    if (req.method() === 'POST') {
+      posts.push(req.url().split('/api/')[1])
+      assert.equal(req.headers()['x-devlease'], '1')
+      runtime = req.url().endsWith('/start') ? { state: 'running', serial: 'emulator-5566' } : { state: 'off' }
+      return route.fulfill({ json: { status: 'ok' } })
+    }
+    return route.fulfill({ json: { ...state, devices: [{ ...device, lease: null, runtime }] } })
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  const start = page.getByRole('button', { name: 'Start', exact: true })
+  const shutdown = page.getByRole('button', { name: 'Shut down', exact: true })
+  const apps = page.getByRole('button', { name: 'Apps', exact: true })
+  await page.getByText('Off', { exact: true }).waitFor()
+  assert.equal(await start.isEnabled(), true)
+  assert.equal(await shutdown.isEnabled(), false)
+  assert.equal(await apps.isEnabled(), false)
+  await start.click()
+  await page.getByText('Running', { exact: true }).waitFor()
+  await page.getByText('Free', { exact: true }).waitFor()
+  assert.equal(await start.isEnabled(), false)
+  assert.equal(await shutdown.isEnabled(), true)
+  assert.equal(await apps.isEnabled(), true)
+  await page.getByRole('button', { name: 'Copy emulator-5566', exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Copy emulator-5554', exact: true }).waitFor()
+  await shutdown.click()
+  await page.getByText('Off', { exact: true }).waitFor()
+  assert.deepEqual(posts, ['devices/8/start', 'devices/8/shutdown'])
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+})
+
+test('unknown, leased and cleanup devices cannot be manually controlled', async () => {
+  const unknown = { ...device, id: 9, name: 'Unknown device', native_id: 'Unknown', lease: null, runtime: { state: 'unknown' } }
+  const cleanup = { ...device, id: 10, name: 'Cleanup device', native_id: 'Cleanup',
+    lease: { ...device.lease, cleanup_pending: true, released_at: now } }
+  const page = await openDashboard(route => route.fulfill({ json: { ...state, devices: [device, unknown, cleanup] } }))
+  for (const name of ['Pixel 9', 'Unknown device', 'Cleanup device']) {
+    const row = page.getByRole('row').filter({ hasText: name })
+    for (const action of ['Start', 'Shut down', 'Apps']) {
+      assert.equal(await row.getByRole('button', { name: action, exact: true }).isEnabled(), false)
+    }
+  }
+})
+
+test('apps search, protection, explicit target confirmation and refreshed uninstall work on mobile', async () => {
+  let apps = [{ id: 'com.demo.app', name: 'Demo', type: 'user', removable: true },
+    { id: 'com.android.settings', name: 'Settings', type: 'system' },
+    { id: 'com.demo.unknown', name: null, type: 'unknown' }]
+  let removed = false
+  const page = await openDashboard(route => {
+    const req = route.request()
+    if (req.url().endsWith('/state')) return route.fulfill({ json: { ...state, devices: [{ ...device, lease: null }] } })
+    assert.equal(req.headers()['x-devlease'], '1')
+    if (req.url().endsWith('/uninstall')) {
+      assert.deepEqual(req.postDataJSON(), { app_id: 'com.demo.app', confirm: true })
+      removed = true
+      apps = apps.filter(app => app.id !== 'com.demo.app')
+      return route.fulfill({ json: { status: 'ok' } })
+    }
+    assert.equal(req.url().endsWith('/devices/8/apps'), true)
+    return route.fulfill({ json: { device: 8, native_id: 'Pixel_9', apps } })
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByRole('button', { name: 'Apps', exact: true }).click()
+  const modal = page.getByRole('dialog', { name: 'Installed apps' })
+  await modal.getByText('Demo', { exact: true }).waitFor()
+  assert.equal(await modal.getByRole('button', { name: 'Uninstall com.android.settings', exact: true }).isEnabled(), false)
+  assert.equal(await modal.getByRole('button', { name: 'Uninstall com.demo.unknown', exact: true }).isEnabled(), false)
+  const search = modal.getByRole('searchbox', { name: 'Search installed apps' })
+  await search.fill('demo.app')
+  assert.equal(await modal.getByText('Settings', { exact: true }).count(), 0)
+  page.once('dialog', async dialog => { assert.match(dialog.message(), /com.demo.app.*Pixel 9.*Pixel_9/s); assert.match(dialog.message(), /deletes.*data/s); await dialog.dismiss() })
+  await modal.getByRole('button', { name: 'Uninstall com.demo.app', exact: true }).click()
+  assert.equal(removed, false)
+  page.once('dialog', dialog => dialog.accept())
+  await modal.getByRole('button', { name: 'Uninstall com.demo.app', exact: true }).click()
+  await modal.getByText('No matching apps.').waitFor()
+  assert.equal(removed, true)
+  await search.clear()
+  await modal.getByText('Settings', { exact: true }).waitFor()
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+  await modal.getByRole('button', { name: 'Close apps' }).click()
+  await modal.waitFor({ state: 'hidden' })
+})
+
+test('apps show empty state, list errors and uninstall errors without claiming success', async () => {
+  let reads = 0
+  const page = await openDashboard(route => {
+    const url = route.request().url()
+    if (url.endsWith('/state')) return route.fulfill({ json: { ...state, devices: [{ ...device, lease: null }] } })
+    if (url.endsWith('/uninstall')) return route.fulfill({ status: 500, json: { error: 'uninstall refused' } })
+    if (++reads === 1) return route.fulfill({ status: 500, json: { error: 'device offline' } })
+    return route.fulfill({ json: { apps: reads === 2 ? [] : [{ id: 'com.demo.app', name: 'Demo', type: 'user', removable: true }] } })
+  })
+  await page.getByRole('button', { name: 'Apps', exact: true }).click()
+  const modal = page.getByRole('dialog')
+  await modal.getByRole('alert').getByText('device offline').waitFor()
+  await modal.getByRole('button', { name: 'Refresh apps' }).click()
+  await modal.getByText('No installed apps found.').waitFor()
+  await modal.getByRole('button', { name: 'Refresh apps' }).click()
+  await modal.getByText('Demo', { exact: true }).waitFor()
+  page.once('dialog', dialog => dialog.accept())
+  await modal.getByRole('button', { name: 'Uninstall com.demo.app', exact: true }).click()
+  await modal.getByRole('alert').getByText('uninstall refused').waitFor()
+  assert.equal(await modal.getByText('Demo', { exact: true }).isVisible(), true)
+  assert.equal(await modal.getByText('Uninstalled com.demo.app.').count(), 0)
+})
+
+test('an intervening lease invalidates the app list until a fresh inventory arrives', async () => {
+  let leased = false, replaced = false
+  const page = await openDashboard(route => route.fulfill({ json: route.request().url().endsWith('/state')
+    ? { ...state, devices: [{ ...device, lease: leased ? device.lease : null }] }
+    : replaced ? { apps: [{ id: 'org.new.app', name: 'New app', type: 'user', removable: true }] }
+    : { apps: [{ id: 'com.demo.app', name: 'Demo', type: 'user', removable: true }] } }))
+  await page.getByRole('button', { name: 'Apps', exact: true }).click()
+  const uninstall = page.getByRole('button', { name: 'Uninstall com.demo.app', exact: true })
+  await uninstall.waitFor()
+  assert.equal(await uninstall.isEnabled(), true)
+  leased = true
+  await page.clock.fastForward(3500)
+  await page.getByText(/no longer running and free/).waitFor()
+  assert.equal(await uninstall.count(), 0)
+  leased = false
+  replaced = true
+  await page.clock.fastForward(3500)
+  await page.getByText('New app', { exact: true }).waitFor()
+  assert.equal(await uninstall.count(), 0)
+})
+
+test('apps are reloaded when a lease starts and ends between two snapshots', async () => {
+  let released = false
+  const page = await openDashboard(route => route.fulfill({ json: route.request().url().endsWith('/state')
+    ? { ...state, devices: [{ ...device, lease: null, last_lease_id: released ? 15 : 13 }] }
+    : { apps: released ? [] : [{ id: 'com.demo.app', name: 'Demo', type: 'user', removable: true }] } }))
+  await page.getByRole('button', { name: 'Apps', exact: true }).click()
+  await page.getByText('Demo', { exact: true }).waitFor()
+  released = true
+  await page.clock.fastForward(3500)
+  await page.getByText('No installed apps found.').waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Uninstall com.demo.app' }).count(), 0)
+})
 
 test('a background update keeps keyboard focus and the selected device action', async () => {
   let polls = 0

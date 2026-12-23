@@ -80,6 +80,43 @@ and `.lease` is the number for `renew` and `release`. Re-read the file in a fres
 an active lease by number:
 `devlease status --json | jq '.devices[] | select(.lease.id == 117 and .lease.released_at == null)'`.
 
+### Free-device controls and installed apps
+
+Dashboard controls manage free devices only: lease availability is separate from actual
+runtime (`running`, `off`, `unknown`). Running does not authorize use. All active leases
+(including your own), pending cleanup and concurrent operations block these controls; never
+release someone else's lease to enable them. Inside your own lease use its exact serial with
+platform tools. A manual dashboard Start leaves the device running and free, with normal idle
+shutdown and a restarted idle observation period. It does not grant a lease for subsequent work.
+
+```sh
+devlease apps list --kind ios --device EXACT-UDID --json
+devlease apps list --kind android --device Pixel_9_API_36 --json
+# Destructive: only after the user approves removing this exact app and its data on this device.
+devlease apps uninstall --kind android --device Pixel_9_API_36 com.example.app --yes
+devlease apps uninstall --kind ios --device EXACT-UDID com.example.app --yes
+```
+
+These commands require a running free device and an exact native ID (iOS UDID or Android AVD
+name, not a display name/substring/Android serial). `list --json` returns `device` (registry ID),
+`kind`, `native_id`, actual `serial`, and `apps`: each has `id`, nullable `name`, `type`
+(`user`, `system`, `unknown`) and `removable`. Android does not supply display names. An empty array is a
+successful empty list, not discovery failure. Plain list prints type, ID and name if available.
+
+Uninstall requires the exact ID and explicit `--yes` confirmation of app/data deletion; it
+rechecks the installed type and refuses system, unknown, missing or malformed targets. Android
+rechecks the AVD identity at the observed port before app commands. Browser labels and copied
+lease environment are not ownership proof. Exit 0 means success; 2 means invalid arguments,
+missing confirmation, busy device or unavailable runtime; 1 means backend/protection/registry
+failure. After success, list again. Report failures rather than trying raw commands without a lease.
+
+`status --json` adds `devices[].runtime` with `state`, `checked_at`, actual running `port`/`serial`
+and `error`. The device's existing `port`/`serial` remain its assigned lease address. The service
+observes runtime about every 30 seconds, independently of dashboard GET reads and idle shutdown
+configuration. Failed discovery or observations older than 90 seconds become `unknown`, not
+`off`; Rescan refreshes explicitly. Without the service, cached runtime can be unknown even
+though ordinary registry discovery succeeded. Do not infer the real AVD from an assigned port.
+
 ### History
 
 `devlease history --json` returns an array of the latest 100 leases, including active ones;
@@ -262,4 +299,6 @@ If none fits, report the missing image. Leave SDK installation to the user.
 ## For the user
 
 The web page (`devlease serve`, default `http://127.0.0.1:7788`) shows the registry, holders, queue,
-memory and caches, and cleans caches. Limits: `devlease config`.
+actual runtime, memory and caches. It starts/shuts down free devices, searches installed apps
+and confirms user-app removal on running free devices, approves requests and cleans caches.
+System and unclassified apps are protected. Limits: `devlease config`.

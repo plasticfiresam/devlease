@@ -374,6 +374,23 @@ def cmd_status(args) -> int:
     return 0
 
 
+def cmd_apps(args) -> int:
+    from . import controls
+    con = connect()
+    device_id = controls.exact_device(con, args.kind, args.device)
+    if args.action == "uninstall":
+        result = controls.operate(con, device_id, "uninstall", app_id=args.app_id, confirm=args.yes)
+        emit(result)
+    else:
+        result = controls.operate(con, device_id, "apps")
+        if args.json:
+            emit(result)
+        else:
+            for app in result["apps"]:
+                print(f"{app['type']:8} {app['id']}  {app['name'] or ''}")
+    return 0
+
+
 def cmd_history(args) -> int:
     if not 1 <= args.limit <= 1000:
         raise pool.BadRequest("--limit must be between 1 and 1000")
@@ -497,6 +514,19 @@ def build_parser() -> argparse.ArgumentParser:
     hist.add_argument("--json", action="store_true")
     hist.add_argument("--limit", type=int, default=100, help="most recent leases, 1..1000 (default 100)")
     hist.set_defaults(fn=cmd_history)
+
+    apps = sub.add_parser("apps", help="inspect or uninstall apps on an exact, running, free device")
+    app_actions = apps.add_subparsers(dest="action", required=True)
+    for action in ("list", "uninstall"):
+        app = app_actions.add_parser(action)
+        app.add_argument("--kind", required=True, choices=pool.KINDS)
+        app.add_argument("--device", required=True, help="exact native ID: iOS UDID or Android AVD name")
+        if action == "list":
+            app.add_argument("--json", action="store_true", help="machine-readable device and apps")
+        else:
+            app.add_argument("app_id", help="exact bundle/package ID; uninstall deletes its data")
+            app.add_argument("--yes", action="store_true", help="confirm uninstall and application data loss")
+        app.set_defaults(fn=cmd_apps)
 
     q = sub.add_parser("request-device", help="ask for a device that is not in the pool")
     q.add_argument("--kind", required=True, choices=pool.KINDS)

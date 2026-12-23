@@ -9,7 +9,7 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 
-from . import idle, pool, system
+from . import backends, controls, idle, pool, system
 from .db import connect
 from .page import PAGE
 
@@ -70,10 +70,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._trusted() or self.headers.get("X-Devlease") != "1":
             return self._send(403, {"error": "forbidden"})
-        length = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(length) or b"{}")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= length <= 16384:
+                return self._send(400, {"error": "invalid request size"})
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                return self._send(400, {"error": "expected a JSON object"})
+        except (ValueError, TypeError):
+            return self._send(400, {"error": "invalid JSON request"})
         con = self.con
         try:
+            if m := re.fullmatch(r"/api/devices/(\d+)/(start|shutdown|apps|uninstall)", self.path):
+                return self._send(200, controls.operate(
+                    con, int(m[1]), m[2], app_id=body.get("app_id"), confirm=body.get("confirm")))
             if m := re.fullmatch(r"/api/leases/(\d+)/release", self.path):
                 return self._send(200, pool.release(con, int(m[1]), source="web"))
             if m := re.fullmatch(r"/api/requests/(\d+)/(approve|reject)", self.path):
@@ -85,12 +95,14 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/sync":
                 for kind in pool.KINDS:
                     try:
-                        pool.sync(con, kind, force=True)
+                        controls.refresh(con, kind)
                     except Exception as e:
                         return self._send(500, {"error": f"{kind}: {e}"})
                 return self._send(200, {"status": "ok"})
         except pool.BadRequest as e:
             return self._send(400, {"error": str(e)})
+        except (backends.BackendError, OSError, ValueError) as e:
+            return self._send(500, {"error": str(e)})
         self._send(404, {"error": "not found"})
 
 
@@ -102,6 +114,9 @@ class _LoopbackServer(ThreadingHTTPServer):
 
 
 def make_server(port: int) -> ThreadingHTTPServer:
+    # WAL setup precedes BEGIN IMMEDIATE. Finish it before discovery, maintenance
+    # and the first HTTP request can race to initialize the same registry.
+    connect().close()
     server = _LoopbackServer(("127.0.0.1", port), Handler)
     server.metrics = system.Metrics()
     return server
@@ -124,8 +139,8 @@ def _rescan(stop: threading.Event) -> None:
     """Run inventory and idle checks independently of HTTP traffic and lease expiry.
 
     Each platform has its own next scan deadline and observation history. A
-    failed scan discards only that platform's idle timers and retries in one
-    minute. Discovery and shutdown can block, so they must not run in the
+    failed scan discards only that platform's idle timers and retries in 30
+    seconds. Discovery and shutdown can block, so they must not run in the
     maintenance thread responsible for expiring leases.
     """
     due = dict.fromkeys(pool.KINDS, 0)
@@ -136,11 +151,11 @@ def _rescan(stop: threading.Event) -> None:
                 continue
             try:
                 with closing(connect()) as con:
-                    due[kind] = monitors[kind].scan(con, kind)
+                    due[kind] = min(monitors[kind].scan(con, kind), time.time() + 30)
             except (sqlite3.Error, OSError, RuntimeError, ValueError) as e:
                 monitors[kind] = idle.Monitor()
                 print(f"devlease: cannot scan {kind} for idle devices: {e}", file=sys.stderr)
-                due[kind] = time.time() + 60
+                due[kind] = time.time() + 30
         stop.wait(max(0, min(due.values()) - time.time()))
 
 

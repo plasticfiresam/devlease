@@ -65,6 +65,447 @@ class Base(unittest.TestCase):
         return p.read_text().splitlines() if p.exists() else []
 
 
+class DeviceControls(Base):
+    def test_apps_require_a_running_device_and_exact_native_id(self):
+        out = self.cli("apps", "list", "--kind", "ios", "--device", "UDID-PHONE", "--json")
+        self.assertEqual(out.returncode, 2, out.stderr)
+        self.assertIn("running", out.stderr)
+        out = self.cli("apps", "list", "--kind", "ios", "--device", "iPhone", "--json")
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("native ID", out.stderr)
+
+    def fixture_apps(self):
+        apps = [{"id": "com.example.demo", "name": "Demo", "type": "user"},
+                {"id": "com.example.system", "name": "Settings", "type": "system"},
+                {"id": "com.example.unknown"}]
+        data = {"devices": [dict(d, booted=True, running_port=5554 if d["kind"] == "android" else None)
+                            for d in DEVICES["devices"]],
+                "apps": {d["native_id"]: apps for d in DEVICES["devices"]}}
+        self.fake.write_text(json.dumps(data))
+        return data
+
+    def test_cli_lists_and_uninstalls_only_confirmed_user_apps_for_both_platforms(self):
+        self.fixture_apps()
+        for kind, native_id in (("ios", "UDID-PHONE"), ("android", "Pixel_8_API_35")):
+            with self.subTest(kind=kind):
+                args = ("--kind", kind, "--device", native_id)
+                listed = self.cli("apps", "list", *args, "--json")
+                self.assertEqual(listed.returncode, 0, listed.stderr)
+                result = json.loads(listed.stdout)
+                self.assertEqual(result["native_id"], native_id)
+                self.assertEqual(result["apps"][0], {"id": "com.example.demo", "name": "Demo", "type": "user",
+                                                     "removable": True})
+                self.assertFalse(any(app["removable"] for app in result["apps"][1:]))
+                self.assertNotEqual(self.cli("apps", "uninstall", *args, "com.example.demo").returncode, 0)
+                for target in ("com.example.system", "com.example.unknown", "com.example.missing", "--wipe", "com.x;reboot"):
+                    refused = self.cli("apps", "uninstall", *args, target, "--yes")
+                    self.assertNotEqual(refused.returncode, 0)
+                removed = self.cli("apps", "uninstall", *args, "com.example.demo", "--yes")
+                self.assertEqual(removed.returncode, 0, removed.stderr)
+                remaining = json.loads(self.cli("apps", "list", *args, "--json").stdout)["apps"]
+                self.assertEqual([app["id"] for app in remaining], ["com.example.system", "com.example.unknown"])
+
+    def test_cli_refuses_leases_cleanup_and_surfaces_backend_failure(self):
+        data = self.fixture_apps()
+        lease = self.acquire("--device", "UDID-PHONE")
+        args = ("--kind", "ios", "--device", "UDID-PHONE")
+        # A copied lease environment or matching holder label is not ownership.
+        self.env["DEVLEASE_LEASE"] = str(lease["lease"])
+        out = self.cli("apps", "list", *args, "--json")
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("leased", out.stderr)
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        from devlease import db, pool
+        with contextlib.closing(db.connect()) as con:
+            row = con.execute("SELECT id FROM devices WHERE native_id='UDID-PHONE'").fetchone()
+            with pool.device_lock(row["id"]):
+                self.cli("release", str(lease["lease"]))
+            self.assertIn("cleanup", self.cli("apps", "list", *args, "--json").stderr)
+        other = ("--kind", "ios", "--device", "UDID-PAD")
+        data["apps_error"] = "inventory failed"
+        self.fake.write_text(json.dumps(data))
+        out = self.cli("apps", "list", *other, "--json")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("inventory failed", out.stderr)
+
+    def test_runtime_state_is_separate_cached_and_expires_without_device_calls(self):
+        self.fixture_apps()
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        from devlease import backends, controls, db, pool
+        with contextlib.closing(db.connect()) as con:
+            controls.refresh(con, "ios")
+            initial = pool.state(con)
+            phone = next(d for d in initial["devices"] if d["native_id"] == "UDID-PHONE")
+            self.assertEqual(phone["runtime"]["state"], "running")
+            self.assertIsNone(phone["lease"])
+            with patch.object(backends.Fake, "list_devices", side_effect=AssertionError("GET must not discover")), \
+                    patch("time.time", return_value=initial["now"] + 91):
+                self.assertEqual(pool.state(con)["devices"][0]["runtime"]["state"], "unknown")
+            data = json.loads(self.fake.read_text())
+            data["runtime_error"] = "adb unavailable"
+            self.fake.write_text(json.dumps(data))
+            with self.assertRaisesRegex(backends.BackendError, "unavailable"):
+                controls.refresh(con, "ios")
+            self.assertTrue(all(d["runtime"]["state"] == "unknown" for d in pool.state(con)["devices"]))
+
+    def test_app_checks_publish_power_even_when_removal_is_refused_or_device_stopped(self):
+        self.fixture_apps()
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        from devlease import backends, controls, db, pool
+        with contextlib.closing(db.connect()) as con:
+            device = controls.exact_device(con, "ios", "UDID-PHONE")
+            def power():
+                return next(d["runtime"]["state"] for d in pool.state(con)["devices"] if d["id"] == device)
+            controls.operate(con, device, "apps")
+            self.assertEqual(power(), "running")
+            with self.assertRaises(backends.BackendError):
+                controls.operate(con, device, "uninstall", app_id="com.example.system", confirm=True)
+            self.assertEqual(power(), "running")
+            self.fake.write_text(json.dumps(DEVICES))
+            with self.assertRaisesRegex(pool.BadRequest, "running"):
+                controls.operate(con, device, "apps")
+            self.assertEqual(power(), "off")
+
+    def test_delayed_scan_cannot_undo_a_more_recent_shutdown(self):
+        self.fixture_apps()
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        from devlease import controls, db, pool
+        with contextlib.closing(db.connect()) as con:
+            controls.refresh(con, "ios")
+            device = controls.exact_device(con, "ios", "UDID-PHONE")
+            observed_at = time.time()
+            controls.operate(con, device, "shutdown")
+            controls.record(con, "ios", {"UDID-PHONE": {"state": "running"},
+                                         "UDID-PAD": {"state": "off"}}, checked_at=observed_at)
+            powers = {d["native_id"]: d["runtime"]["state"] for d in pool.state(con)["devices"]}
+            self.assertEqual(powers["UDID-PHONE"], "off")
+            self.assertEqual(powers["UDID-PAD"], "off")
+
+    def test_short_lease_changes_inventory_generation_only_for_its_device(self):
+        self.fixture_apps()
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        from devlease import controls, db, pool
+        with contextlib.closing(db.connect()) as con:
+            controls.refresh(con, "ios")
+            def generations():
+                return {d["native_id"]: d["last_lease_id"] for d in pool.state(con)["devices"]}
+            before = generations()
+            lease = self.acquire("--device", "UDID-PHONE")
+            self.assertEqual(self.cli("release", str(lease["lease"]), "--keep-booted").returncode, 0)
+            self.assertEqual(generations(), {**before, "UDID-PHONE": lease["lease"]})
+
+    def test_bad_idle_policy_does_not_invalidate_service_observations(self):
+        self.fixture_apps()
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        from devlease import db, pool, server
+        config = Path.home() / ".devlease" / "config.yaml"
+        config.parent.mkdir()
+        config.write_text("idle_shutdown_minutes: invalid\n")
+        stop = threading.Event()
+        with patch.object(stop, "wait", side_effect=lambda delay: stop.set()):
+            server._rescan(stop)
+        with contextlib.closing(db.connect()) as con:
+            devices = pool.state(con)["devices"]
+        self.assertEqual([d["runtime"]["state"] for d in devices], ["running"] * 4)
+        self.assertEqual(self.log(), [])
+
+    def test_disabled_idle_shutdown_still_refreshes_runtime(self):
+        self.fixture_apps()
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        from devlease import db, idle, pool
+        config = Path.home() / ".devlease" / "config.yaml"
+        config.parent.mkdir()
+        config.write_text("idle_shutdown_minutes: 0\n")
+        with contextlib.closing(db.connect()) as con:
+            for kind in ("ios", "android"):
+                idle.Monitor().scan(con, kind)
+            devices = pool.state(con)["devices"]
+        self.assertEqual(len(devices), 4)
+        self.assertTrue(all(d["runtime"]["state"] == "running" for d in devices))
+        self.assertEqual(self.log(), [])
+
+    def test_manual_reboot_restarts_normal_idle_observation(self):
+        self.fixture_apps()
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        from devlease import controls, db, idle
+        with contextlib.closing(db.connect()) as con:
+            monitor = idle.Monitor()
+            with patch("time.monotonic", return_value=0):
+                monitor.scan(con, "ios")
+            device_id = controls.exact_device(con, "ios", "UDID-PHONE")
+            controls.operate(con, device_id, "shutdown")
+            controls.operate(con, device_id, "start")
+            with patch("time.monotonic", return_value=3601):
+                monitor.scan(con, "ios")
+            self.assertEqual(self.log().count("shutdown UDID-PHONE"), 1)
+            with patch("time.monotonic", return_value=7202):
+                monitor.scan(con, "ios")
+            self.assertEqual(self.log().count("shutdown UDID-PHONE"), 2)
+
+    def test_manual_start_leaves_free_and_shutdown_refuses_busy_lock_or_lease(self):
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        from devlease import controls, db, pool
+        with contextlib.closing(db.connect()) as con:
+            for kind, native_id in (("ios", "UDID-PHONE"), ("android", "Pixel_8_API_35")):
+                device_id = controls.exact_device(con, kind, native_id)
+                with pool.device_lock(device_id):
+                    with self.assertRaisesRegex(pool.BadRequest, "busy"):
+                        controls.operate(con, device_id, "start")
+                controls.operate(con, device_id, "start")
+                state = next(d for d in pool.state(con)["devices"] if d["id"] == device_id)
+                self.assertIsNone(state["lease"])
+                self.assertEqual(state["runtime"]["state"], "running")
+                controls.operate(con, device_id, "shutdown")
+                state = next(d for d in pool.state(con)["devices"] if d["id"] == device_id)
+                self.assertEqual(state["runtime"]["state"], "off")
+            lease = self.acquire("--device", "UDID-PHONE")
+            phone = controls.exact_device(con, "ios", "UDID-PHONE")
+            with self.assertRaisesRegex(pool.BadRequest, "leased"):
+                controls.operate(con, phone, "start")
+            self.assertIsNone(pool.lease_view(con, lease["lease"])["released_at"])
+
+
+class DeviceControlTools(Base):
+    def setUp(self):
+        super().setUp()
+        self.env.pop("DEVLEASE_FAKE_FILE")
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        from devlease import backends
+        self.backend = backends
+        self.enterContext(patch.object(backends, "sdk_tool", return_value="adb"))
+
+    def test_ios_names_types_openstep_conversion_and_uninstall_target(self):
+        import plistlib
+        apps = {"com.demo.app": {"ApplicationType": "User", "CFBundleDisplayName": "Demo"},
+                "com.apple.settings": {"ApplicationType": "System"},
+                "com.demo.unknown": {}}
+        commands = []
+        def tool(command, **kwargs):
+            commands.append(command)
+            if command[:2] == ["plutil", "-convert"]:
+                self.assertEqual(kwargs["input"], "{ OpenStep plist; }")
+                output = plistlib.dumps(apps).decode()
+            elif command[2] == "listapps":
+                output = "{ OpenStep plist; }"
+            else:
+                self.assertEqual(command, ["xcrun", "simctl", "uninstall", "EXACT-UDID", "com.demo.app"])
+                output = ""
+            return subprocess.CompletedProcess(command, 0, output, "")
+        with patch("subprocess.run", side_effect=tool):
+            ios = self.backend.IOS()
+            target = {"native_id": "EXACT-UDID"}
+            listed = ios.list_apps(target)
+            self.assertIn({"id": "com.demo.app", "name": "Demo", "type": "user"}, listed)
+            for app in ("com.apple.settings", "com.demo.unknown", "com.demo.missing", "com.demo.app;bad"):
+                with self.assertRaises(self.backend.BackendError):
+                    ios.uninstall_app(target, app)
+            ios.uninstall_app(target, "com.demo.app")
+        self.assertEqual(sum(cmd[2] == "uninstall" for cmd in commands if cmd[0] == "xcrun"), 1)
+
+    def test_ios_binary_plist_and_runtime_transitions(self):
+        import plistlib
+        from devlease import controls
+        apps = {"com.demo.app": {"ApplicationType": "User", "CFBundleName": "Demo"}}
+        def tool(command, **kwargs):
+            if command[2] == "listapps":
+                self.assertFalse(kwargs["text"])
+                output = plistlib.dumps(apps, fmt=plistlib.FMT_BINARY)
+            else:
+                data = {"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+                    {"udid": "PHONE", "name": "Phone", "state": state}]}}
+                output = json.dumps(data)
+            return subprocess.CompletedProcess(command, 0, output, b"" if isinstance(output, bytes) else "")
+        with patch("subprocess.run", side_effect=tool):
+            ios = self.backend.IOS()
+            self.assertEqual(ios.list_apps({"native_id": "PHONE"})[0]["name"], "Demo")
+            for state, expected in (("Booted", "running"), ("Shutdown", "off"), ("Booting", "unknown")):
+                self.assertEqual(controls.observe(ios, ios.list_devices())["PHONE"]["state"], expected)
+
+    def test_android_observed_port_identity_types_and_uninstall_failure(self):
+        from devlease import controls
+        commands = []
+        identity = "Pixel"
+        uninstall = "Success"
+        def tool(command, **kwargs):
+            commands.append(command)
+            if command == ["adb", "devices"]:
+                output = "List of devices attached\nemulator-5566\tdevice\nemulator-5558\toffline\nphysical\tdevice\n"
+            elif command == ["adb", "devices", "-l"]:
+                output = "List of devices attached\nemulator-5566 device product:sdk transport_id:78\n"
+            elif command == ["adb", "-s", "emulator-5566", "emu", "avd", "name"]:
+                output = identity + "\nOK\n"
+            else:
+                self.assertEqual(command[:3], ["adb", "-t", "78"])
+                if command[3:] == ["uninstall", "com.demo.app"]:
+                    output = uninstall
+                else:
+                    flags = command[3:]
+                    self.assertEqual(flags[:4], ["shell", "pm", "list", "packages"])
+                    output = {"-s": "package:com.android.settings\npackage:com.updated.system\n",
+                              "-3": "package:com.demo.app\npackage:com.updated.system\n",
+                              "packages": "package:com.demo.app\npackage:com.android.settings\n"
+                                          "package:com.demo.unknown\npackage:com.updated.system\n"}[flags[-1]]
+            return subprocess.CompletedProcess(command, 0, output, "")
+        android = self.backend.Android()
+        with patch("subprocess.run", side_effect=tool):
+            observation = controls.observe(android, [{"native_id": "Pixel"}, {"native_id": "Other"}])
+            self.assertEqual(observation["Pixel"]["port"], 5566)
+            self.assertEqual(observation["Other"]["state"], "unknown")
+            target = {"native_id": "Pixel", "port": 5566}
+            listed = android.list_apps(target)
+            self.assertEqual({a["id"]: a["type"] for a in listed},
+                             {"com.demo.app": "user", "com.android.settings": "system",
+                              "com.demo.unknown": "unknown", "com.updated.system": "system"})
+            for app in ("com.android.settings", "com.updated.system", "com.demo.unknown", "com.demo.absent"):
+                with self.assertRaises(self.backend.BackendError):
+                    android.uninstall_app(target, app)
+            android.uninstall_app(target, "com.demo.app")
+            uninstall = "Failure [DELETE_FAILED_INTERNAL_ERROR]"
+            with self.assertRaisesRegex(self.backend.BackendError, "DELETE_FAILED"):
+                android.uninstall_app(target, "com.demo.app")
+            identity = "Recycled_AVD"
+            before = len(commands)
+            with self.assertRaisesRegex(self.backend.BackendError, "expected AVD"):
+                android.uninstall_app(target, "com.demo.app")
+            self.assertFalse(any("uninstall" in c or "shell" in c for c in commands[before:]))
+
+    def test_android_replaced_transport_during_identity_check_refuses_app_access(self):
+        transports = iter((78, 79))
+        def tool(command, **kwargs):
+            if command == ["adb", "devices", "-l"]:
+                output = f"List of devices attached\nemulator-5566 device transport_id:{next(transports)}\n"
+            else:
+                self.assertEqual(command, ["adb", "-s", "emulator-5566", "emu", "avd", "name"])
+                output = "Pixel\nOK\n"
+            return subprocess.CompletedProcess(command, 0, output, "")
+        with patch("subprocess.run", side_effect=tool):
+            with self.assertRaisesRegex(self.backend.BackendError, "transport"):
+                self.backend.Android().uninstall_app({"native_id": "Pixel", "port": 5566}, "com.demo.app")
+
+    def test_ios_power_commands_are_exact_and_inherit_the_device_lock(self):
+        from devlease import controls, db, pool
+        commands = []
+        with contextlib.closing(db.connect()) as con:
+            power = "Shutdown"
+            def tool(command, **kwargs):
+                nonlocal power
+                self.assertFalse(con.in_transaction)
+                if command[2] == "list":
+                    output = json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+                        {"udid": "EXACT-UDID", "name": "Phone", "state": power}]}})
+                    return subprocess.CompletedProcess(command, 0, output, "")
+                commands.append(command)
+                self.assertEqual(len(kwargs["pass_fds"]), 1)
+                with pool.device_lock(device_id) as other:
+                    self.assertIsNone(other)
+                power = "Shutdown" if command[2] == "shutdown" else "Booted"
+                return subprocess.CompletedProcess(command, 0, "", "")
+            with patch("subprocess.run", side_effect=tool):
+                device_id = controls.exact_device(con, "ios", "EXACT-UDID")
+                controls.operate(con, device_id, "start")
+                controls.operate(con, device_id, "shutdown")
+        self.assertEqual(commands, [["xcrun", "simctl", "boot", "EXACT-UDID"],
+                                    ["xcrun", "simctl", "bootstatus", "EXACT-UDID", "-b"],
+                                    ["xcrun", "simctl", "shutdown", "EXACT-UDID"]])
+
+    def test_android_app_timeout_keeps_both_avd_and_observed_port_locked(self):
+        from devlease import controls, db, pool
+        avds = Path(self.env["ANDROID_AVD_HOME"])
+        avds.mkdir()
+        for name in ("Other", "Pixel"):
+            (avds / f"{name}.ini").touch()
+        child = None
+        with contextlib.closing(db.connect()) as con:
+            with db.tx(con):
+                for name, port in (("Pixel", 5554), ("Other", 5556)):
+                    con.execute("INSERT INTO devices(kind,native_id,name,profile,os,port) VALUES(?,?,?,?,?,?)",
+                                ("android", name, name, "phone", "35", port))
+            rows = {r["native_id"]: dict(r) for r in con.execute("SELECT * FROM devices")}
+            def tool(command, **kwargs):
+                nonlocal child
+                self.assertFalse(con.in_transaction, "external calls must not hold SQLite")
+                if command == ["adb", "devices"]:
+                    output = "List of devices attached\nemulator-5556\tdevice\n"
+                elif command == ["adb", "devices", "-l"]:
+                    output = "List of devices attached\nemulator-5556 device transport_id:19\n"
+                elif command[3:] == ["emu", "avd", "name"]:
+                    output = "Pixel\nOK\n"
+                else:
+                    self.assertEqual(command[1:3], ["-t", "19"])
+                    self.assertEqual(command[3:], ["shell", "pm", "list", "packages"])
+                    self.assertEqual(len(kwargs["pass_fds"]), 2)
+                    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                             stdin=subprocess.PIPE, pass_fds=kwargs["pass_fds"])
+                    raise subprocess.TimeoutExpired(command, 20)
+                return subprocess.CompletedProcess(command, 0, output, "")
+            try:
+                with patch("subprocess.run", side_effect=tool):
+                    with self.assertRaisesRegex(self.backend.BackendError, "timed out"):
+                        controls.operate(con, rows["Pixel"]["id"], "apps")
+                for row in rows.values():
+                    with pool.device_lock(row["id"]) as fd:
+                        self.assertIsNone(fd)
+            finally:
+                if child:
+                    child.communicate(timeout=3)
+
+    def test_lease_acquired_during_discovery_prevents_the_device_operation(self):
+        from devlease import controls, db, pool
+        with contextlib.closing(db.connect()) as con:
+            with db.tx(con):
+                device_id = con.execute(
+                    "INSERT INTO devices(kind,native_id,name,profile,os) VALUES('ios','PHONE','Phone','phone','27')"
+                ).lastrowid
+            lease = None
+            def tool(command, **kwargs):
+                nonlocal lease
+                self.assertEqual(command[2:4], ["list", "devices"])
+                self.assertFalse(con.in_transaction)
+                lease, _, _ = pool.attempt(con, None, pool.Spec("ios", device="PHONE"), 60, "other", None, "")
+                data = {"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+                    {"udid": "PHONE", "name": "Phone", "state": "Booted"}]}}
+                return subprocess.CompletedProcess(command, 0, json.dumps(data), "")
+            with patch("subprocess.run", side_effect=tool):
+                with self.assertRaisesRegex(pool.BadRequest, "leased"):
+                    controls.operate(con, device_id, "shutdown")
+            self.assertIsNone(pool.lease_view(con, lease["lease"])["released_at"])
+
+    def test_failed_locked_discovery_invalidates_the_previous_runtime_observation(self):
+        from devlease import controls, db, pool
+        with contextlib.closing(db.connect()) as con:
+            with db.tx(con):
+                device_id = con.execute(
+                    "INSERT INTO devices(kind,native_id,name,profile,os) VALUES('ios','PHONE','Phone','phone','27')"
+                ).lastrowid
+            controls.record(con, "ios", {"PHONE": {"state": "running", "port": None}})
+            calls = 0
+            def tool(command, **kwargs):
+                nonlocal calls
+                calls += 1
+                self.assertEqual(command[2:4], ["list", "devices"])
+                if calls == 2:
+                    return subprocess.CompletedProcess(command, 1, "", "discovery failed")
+                data = {"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+                    {"udid": "PHONE", "name": "Phone", "state": "Booted"}]}}
+                return subprocess.CompletedProcess(command, 0, json.dumps(data), "")
+            with patch("subprocess.run", side_effect=tool):
+                with self.assertRaisesRegex(self.backend.BackendError, "discovery failed"):
+                    controls.operate(con, device_id, "apps")
+            self.assertEqual(pool.state(con)["devices"][0]["runtime"]["state"], "unknown")
+
+    def test_android_offline_or_failed_discovery_never_means_off(self):
+        from devlease import controls
+        android = self.backend.Android()
+        for output in ("List of devices attached\nemulator-5554\toffline\n",
+                       "List of devices attached\nemulator-5554\tdevice\n"):
+            def tool(command, **kwargs):
+                if command == ["adb", "devices"]:
+                    return subprocess.CompletedProcess(command, 0, output, "")
+                return subprocess.CompletedProcess(command, 1, "", "console unavailable")
+            with patch("subprocess.run", side_effect=tool):
+                self.assertEqual(controls.observe(android, [{"native_id": "Pixel"}])["Pixel"]["state"], "unknown")
+
+
 class Leasing(Base):
     def test_ttl_above_the_cap_is_refused(self):
         out = self.cli("acquire", "--kind", "ios", "--ttl", "31m")
@@ -425,7 +866,8 @@ class Lifecycle(Base):
 
     def test_service_shuts_down_only_booted_unleased_devices_after_one_hour(self):
         self.fake.write_text(json.dumps({"devices": [
-            dict(d, booted=d["native_id"] != "UDID-OLD") for d in DEVICES["devices"]]}))
+            dict(d, booted=d["native_id"] != "UDID-OLD", running_port=5554 if d["kind"] == "android" else None)
+            for d in DEVICES["devices"]]}))
         self.assertEqual(self.cli("config", "max_ttl", "7200").returncode, 0)
         self.acquire("--device", "UDID-PAD", ttl="7200s")
         # Advance the service clock between discovery passes without opening the dashboard.
@@ -2278,6 +2720,17 @@ class Web(Base):
                     clock.return_value += 1
                     self.assertEqual(json.loads(self.get("/api/state"))["memory"]["used"], before + 1)
 
+    def test_first_state_read_on_a_new_registry_does_not_compete_with_a_writer(self):
+        # No CLI call has prepared the registry. Hold the first writer across
+        # the request so the reader cannot promote the database to WAL itself.
+        directory = Path(self.env["DEVLEASE_DIR"])
+        directory.mkdir(exist_ok=True)
+        with contextlib.closing(sqlite3.connect(directory / "devlease.db")) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            state = json.loads(self.get("/api/state"))
+            self.assertEqual(state["devices"], [])
+            self.assertEqual(state["waiters"], [])
+
     def test_state_polling_neither_reaps_nor_waits_for_a_registry_writer(self):
         lease = self.acquire("--device", "UDID-PAD", ttl=".1s")
         time.sleep(.15)
@@ -2371,6 +2824,61 @@ class Web(Base):
         self.assertTrue((target / "f").exists())
         _, body = self.post("/api/caches/busy/clean", {"force": True})
         self.assertEqual(body["status"], "ok")
+
+    def test_device_controls_api_preserves_leases_and_requires_confirmation(self):
+        apps = [{"id": "com.demo.app", "name": "Demo", "type": "user"},
+                {"id": "com.demo.system", "type": "system"}, {"id": "com.demo.unknown"}]
+        data = {"devices": DEVICES["devices"], "apps": {"UDID-PHONE": apps, "Pixel_8_API_35": apps}}
+        self.fake.write_text(json.dumps(data))
+        self.assertEqual(self.post("/api/sync")[0], 200)
+        for native_id in ("UDID-PHONE", "Pixel_8_API_35"):
+            device = next(d for d in json.loads(self.get("/api/state"))["devices"] if d["native_id"] == native_id)
+            path = f"/api/devices/{device['id']}"
+            self.assertEqual(self.post(path + "/apps")[0], 400)
+            self.assertEqual(self.post(path + "/start")[0], 200)
+            state = next(d for d in json.loads(self.get("/api/state"))["devices"] if d["id"] == device["id"])
+            self.assertIsNone(state["lease"])
+            self.assertEqual(state["runtime"]["state"], "running")
+            self.assertEqual(self.post(path + "/apps")[1]["apps"][0]["id"], "com.demo.app")
+            for confirm in (None, False, "true", 1):
+                self.assertEqual(self.post(path + "/uninstall", {"app_id": "com.demo.app", "confirm": confirm})[0], 400)
+            for app_id in ("com.demo.system", "com.demo.unknown", "com.demo.missing", "com.demo;bad"):
+                self.assertNotEqual(self.post(path + "/uninstall", {"app_id": app_id, "confirm": True})[0], 200)
+            status, body = self.post(path + "/uninstall", {"app_id": "com.demo.app", "confirm": True})
+            self.assertEqual((status, body["status"]), (200, "ok"))
+            self.assertNotIn("com.demo.app", [a["id"] for a in self.post(path + "/apps")[1]["apps"]])
+            self.assertEqual(self.post(path + "/shutdown")[0], 200)
+        lease = self.acquire("--device", "UDID-PHONE")
+        device = next(d for d in json.loads(self.get("/api/state"))["devices"] if d["native_id"] == "UDID-PHONE")
+        for action in ("start", "shutdown", "apps", "uninstall"):
+            self.assertEqual(self.post(f"/api/devices/{device['id']}/{action}",
+                                       {"lease": lease["lease"], "holder": "test", "confirm": True,
+                                        "app_id": "com.demo.app"})[0], 400)
+        self.assertIsNone(next(d for d in json.loads(self.get("/api/state"))["devices"]
+                               if d["id"] == device["id"])["lease"]["released_at"])
+
+    def test_device_controls_api_reports_failure_and_unknown_runtime_without_discovering_on_get(self):
+        self.assertEqual(self.post("/api/sync")[0], 200)
+        device = next(d for d in json.loads(self.get("/api/state"))["devices"] if d["native_id"] == "UDID-PHONE")
+        path = f"/api/devices/{device['id']}"
+        self.fake.write_text(json.dumps({**DEVICES, "boot_error": "start failed"}))
+        status, body = self.post(path + "/start")
+        self.assertEqual(status, 500)
+        self.assertIn("start failed", body["error"])
+        from devlease import backends
+        with patch.object(backends.Fake, "list_devices", side_effect=AssertionError("GET discovery")):
+            current = next(d for d in json.loads(self.get("/api/state"))["devices"] if d["id"] == device["id"])
+        self.assertEqual(current["runtime"]["state"], "unknown")
+        self.fake.write_text(json.dumps({**DEVICES, "runtime_error": "discovery failed"}))
+        self.assertEqual(self.post("/api/sync")[0], 500)
+        current = next(d for d in json.loads(self.get("/api/state"))["devices"] if d["id"] == device["id"])
+        self.assertEqual(current["runtime"]["state"], "unknown")
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}/start", b"{}", method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(req)
+        self.assertEqual(error.exception.code, 403)
+        error.exception.close()
+        self.assertEqual(self.post(path + "/start", headers={"Host": "foreign.example"})[0], 403)
 
     def test_request_approval_through_the_page(self):
         self.cli("config", "max_devices_android", "1")

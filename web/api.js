@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 export async function api(path, body, signal) {
   const response = await fetch('/api/' + path, body === undefined ? { signal } : {
     method: 'POST', headers: { 'X-Devlease': '1', 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+    body: JSON.stringify(body), signal,
   })
   const result = await response.json()
   if (!response.ok || result.status === 'failed') {
@@ -56,13 +56,20 @@ export function useRegistry() {
 export function useActions(refresh) {
   const [busy, setBusy] = useState(new Set())
   const [message, setMessage] = useState('')
+  const [failed, setFailed] = useState(false)
   const run = useCallback(async (key, action) => {
     setBusy(keys => new Set(keys).add(key))
     setMessage('')
+    setFailed(false)
     try {
       const result = await action()
-      if (result?.cleanup_pending) setMessage(result.cleanup_error || 'Shutdown pending. The device is still reserved.')
+      if (result?.cleanup_pending) {
+        setFailed(true)
+        setMessage(result.cleanup_error || 'Shutdown pending. The device is still reserved.')
+      }
+      else if (result?.message) setMessage(result.message)
     } catch (e) {
+      setFailed(true)
       setMessage(e.message)
     } finally {
       setBusy(keys => {
@@ -73,5 +80,5 @@ export function useActions(refresh) {
       refresh()
     }
   }, [refresh])
-  return { busy, run, message, dismiss: () => setMessage('') }
+  return { busy, run, message, failed, dismiss: () => setMessage('') }
 }

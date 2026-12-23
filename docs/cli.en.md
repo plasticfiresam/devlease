@@ -21,6 +21,44 @@ device remains unavailable until [cleanup finishes](troubleshooting.en.md#incomp
 `devlease history --json --limit 10` returns the ten most recent leases, including active ones.
 [History](history.en.md) does not refresh device state.
 
+## Installed apps
+
+These commands manage a **running, free** device. They refuse all active leases (including
+your own), unfinished cleanup and concurrent device operations. Do not release someone else's
+lease to enable them. For work inside your own lease, use its exact serial with platform tools.
+
+```sh
+devlease apps list --kind ios --device EXACT-UDID --json
+devlease apps list --kind android --device Pixel_9_API_36 --json
+devlease apps uninstall --kind android --device Pixel_9_API_36 com.example.app --yes
+devlease apps uninstall --kind ios --device EXACT-UDID com.example.app --yes
+```
+
+`--device` accepts only the exact `native_id`: an iOS UDID or Android AVD name, not a display
+name, substring or Android serial. `list --json` returns an object with `device` (registry ID),
+`native_id`, `kind`, actual running `serial` and `apps`. Each app has `id`, nullable `name`,
+`type` (`user`, `system`, `unknown`) and a `removable` flag. Plain `list` prints type, ID and available display name.
+iOS supplies names where available; Android's package manager supplies package IDs only.
+
+`uninstall` requires an exact bundle/package ID and `--yes`, explicitly confirming deletion
+of the app **and its data** on that device. It re-reads installed types immediately before
+removal and refuses system, unknown, missing and malformed targets. Android verifies the real
+AVD name at the observed console port before app commands; assigned ports are not identity.
+Successful uninstall prints JSON; list again to refresh. Exit 0 means success, 2 means invalid
+arguments, missing confirmation, offline/unknown runtime or a busy device, and 1 means a backend,
+protection or registry error.
+
+The dashboard can start/shut down free devices and inspect apps without acquiring or ending a
+lease. A successful manual start leaves the device free and running; ordinary idle shutdown
+still applies and its observation interval restarts. `status --json` includes a cached
+`runtime` object per device: `state` (`running`, `off`, `unknown`), `checked_at`, actual running
+`port`/`serial`, and `error`. The top-level device `port`/`serial` remain the assigned lease
+address for compatibility. Runtime discovery runs in the service about every 30 seconds,
+even when idle shutdown is disabled. Rescan refreshes it explicitly. Dashboard state reads
+do not inspect devices; an observation older than 90 seconds, or failed discovery, becomes
+`unknown`. Without the service, cached runtime can be unknown even after `status` discovers
+the installed inventory.
+
 ## One command: run
 
 For example, check an Android device’s screen resolution without Flutter:

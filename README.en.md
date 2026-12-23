@@ -182,7 +182,7 @@ Rebuild the executable after updating the packaged page.
 
 To edit the dashboard, install [Bun](https://bun.sh/). In `web/`, run
 `bun install --frozen-lockfile` and `bun run build`. Keep the generated
-`src/devlease/dashboard.html` with the sources: installation and runtime need
+`internal/devlease/dashboard.html` with the sources: installation and runtime need
 neither Node.js, Bun nor a CDN. Run `bun test` in `web/` to exercise the page in Chrome.
 
 License: [MIT](LICENSE).

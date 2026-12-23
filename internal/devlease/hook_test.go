@@ -1,0 +1,199 @@
+package devlease
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/plasticfiresam/devlease/internal/guard"
+)
+
+func hookTestEvent(t *testing.T, event, input string) (int, string) {
+	t.Helper()
+	directory := t.TempDir()
+	in, err := os.Create(filepath.Join(directory, "input"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := in.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := in.WriteString(input); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := in.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.Create(filepath.Join(directory, "stderr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := out.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	stdin, stderr := os.Stdin, os.Stderr
+	os.Stdin, os.Stderr = in, out
+	defer func() { os.Stdin, os.Stderr = stdin, stderr }()
+	code := hook(event)
+	data, err := os.ReadFile(out.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code, string(data)
+}
+
+func TestHookIrrelevantCommandsDoNotAccessRegistry(t *testing.T) {
+	// A regular file cannot hold a registry. The fast path must not try to open it.
+	blockedDirectory := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(blockedDirectory, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEVLEASE_DIR", blockedDirectory)
+	for _, command := range []string{
+		"git status", "git status --short", "ls", "go build ./...",
+		"pwd && git diff --stat", "cat 'file with spaces' | wc -l",
+		"go test -tags flutter ./...", "git grep 'flutter run'",
+		"command -v adb", "command -V adb", "command -pv /opt/bin/adb",
+		"git grep 'flutter run --device-id UDID-PAD'", "git grep 'adb -s emulator-5554 shell'",
+		`echo 'xcodebuild test -destination id=UDID-PAD'`,
+		"git grep 'adb shell'", "echo /opt/bin/flutter run -d UDID-PAD",
+		"go test ./internal/adb", "npm run test -- ./flutter",
+		`bash -c 'go test -tags flutter ./...; git grep "flutter run"'`,
+		`go test ./internal/adb -ldflags "-X main.version=$(git describe --tags)"`,
+		"adb version", "adb devices", "adb devices -l", "adb --help",
+		"/opt/platform-tools/adb -s emulator-5554 version",
+		"timeout 60 /opt/bin/adb devices -l",
+		"env X=flutter nice -n 5 /opt/bin/adb --help",
+		`sh -c 'adb version; adb devices; adb --help'`,
+	} {
+		input := `{"tool_name":"Bash","tool_input":{"command":` + strconv.Quote(command) + `}}`
+		if code, stderr := hookTestEvent(t, "pretool", input); code != 0 || stderr != "" {
+			t.Errorf("%q: exit %d, stderr %q", command, code, stderr)
+		}
+	}
+	for _, input := range []string{
+		`{"tool_name":"Read","tool_input":"not shell arguments"}`,
+		`{"tool_name":"Bash","tool_input":null}`,
+		`{"tool_name":"Bash","tool_input":{"command":""}}`,
+	} {
+		if code, stderr := hookTestEvent(t, "pretool", input); code != 0 || stderr != "" {
+			t.Errorf("irrelevant event %s: exit %d, stderr %q", input, code, stderr)
+		}
+	}
+}
+
+func TestHookFastPathSkipsOSChecksWithExistingRegistry(t *testing.T) {
+	t.Setenv("DEVLEASE_DIR", t.TempDir())
+	db, err := openDB(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := db.Tx(func() error {
+		if _, err := db.Exec("INSERT INTO devices(id,kind,native_id,name,profile) VALUES(1,'ios','UDID-PAD','iPad','tablet'),(2,'ios','UDID-PID','PID device','phone')"); err != nil {
+			return err
+		}
+		if _, err := db.Exec("INSERT INTO leases(id,device_id,holder,pid,acquired_at,expires_at) VALUES(1,1,'test',?,1,2)", os.Getpid()); err != nil {
+			return err
+		}
+		// Above both platforms' PID limits: a kernel existence query reports
+		// ESRCH without relying on process reuse or clock-dependent birth dates.
+		_, err := db.Exec("INSERT INTO leases(id,device_id,holder,pid,acquired_at,expires_at) VALUES(2,2,'test',?,?,?)", 1<<30, now(), now()+3600)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject the entire expensive boundary, not a ps replacement: a control
+	// command must reach the real kernel process query and the real registry
+	// reaper. Ordinary commands must reach neither, even with an existing DB.
+	osChecks := 0
+	check := func(session string, probe bool) ([]guard.Device, error) {
+		osChecks++
+		return hookDevices(session, probe)
+	}
+	assertLease := func(id int, reason string) {
+		t.Helper()
+		row, err := db.One("SELECT released_at,end_reason FROM leases WHERE id=?", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row == nil || (row["released_at"] != nil) != (reason != "") || row.S("end_reason") != reason {
+			t.Fatalf("lease %d after hook: %#v; want end reason %q", id, row, reason)
+		}
+	}
+	for _, command := range []string{
+		"git status", "git status --short", "ls", "go build ./...",
+		"go test ./...", "npm run build", "git push", "npm install",
+		"pwd && git diff --stat", "cat 'file with spaces' | wc -l",
+		"glab mr create --description 'Example: xcrun simctl create X Y Z'",
+	} {
+		var stderr bytes.Buffer
+		input := `{"tool_name":"Bash","tool_input":{"command":` + strconv.Quote(command) + `}}`
+		if code := guard.Run("pretool", strings.NewReader(input), &stderr, check); code != 0 || stderr.Len() != 0 {
+			t.Fatalf("%q: exit %d, stderr %q", command, code, stderr.String())
+		}
+		if osChecks != 0 {
+			t.Fatalf("%q reached the registry/process boundary %d times", command, osChecks)
+		}
+		assertLease(1, "")
+		assertLease(2, "")
+	}
+
+	var stderr bytes.Buffer
+	input := `{"tool_name":"Bash","tool_input":{"command":"xcrun simctl boot UDID-PAD"}}`
+	if code := guard.Run("pretool", strings.NewReader(input), &stderr, check); code != 2 || !strings.Contains(stderr.String(), "DEVICE_NOT_LEASED") {
+		t.Fatalf("device control: exit %d, stderr %q", code, stderr.String())
+	}
+	if osChecks != 1 {
+		t.Fatalf("device control reached the real OS boundary %d times; want 1", osChecks)
+	}
+	assertLease(1, "expired")
+	assertLease(2, "holder-dead")
+}
+
+func TestHookBrokenRegistryIsDiagnosticForDeviceCommandsAndProbe(t *testing.T) {
+	directory := t.TempDir()
+	t.Setenv("DEVLEASE_DIR", directory)
+	if err := os.WriteFile(filepath.Join(directory, "devlease.db"), []byte("not a database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{
+		"xcrun simctl create X Y Z", "adb -s emulator-5554 shell ls", "devlease hook probe",
+		"timeout 60 /opt/bin/flutter run -d UDID-PAD",
+		"sudo -u nobody timeout --signal TERM 60 /opt/bin/flutter run -d UDID-PAD",
+		"go test -tags flutter ./... && timeout 60 /opt/bin/flutter run -d UDID-PAD",
+		`sh -c 'timeout 60 /opt/bin/flutter run -d UDID-PAD'`,
+		"adb -s emulator-5554 shell echo --help",
+	} {
+		input := `{"tool_name":"Bash","tool_input":{"command":` + strconv.Quote(command) + `}}`
+		code, stderr := hookTestEvent(t, "pretool", input)
+		if code != 2 || !strings.Contains(stderr, "REGISTRY_UNAVAILABLE") {
+			t.Errorf("%q: exit %d, stderr %q", command, code, stderr)
+		}
+		if strings.Contains(stderr, "GUARD_VERIFIED") {
+			t.Errorf("broken registry incorrectly verified guard: %s", stderr)
+		}
+	}
+	if code, stderr := hookTestEvent(t, "probe", ""); code != 1 || !strings.Contains(stderr, "GUARD_NOT_VERIFIED") {
+		t.Errorf("direct probe: exit %d, stderr %q", code, stderr)
+	}
+}
+
+func TestHookMalformedInputCannotAuthorizeWork(t *testing.T) {
+	if code, stderr := hookTestEvent(t, "pretool", "{broken"); code != 2 || !strings.Contains(stderr, "INVALID_HOOK_INPUT") {
+		t.Fatalf("exit %d, stderr %q", code, stderr)
+	}
+}

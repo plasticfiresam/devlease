@@ -2,9 +2,12 @@
 
 `devlease` — один бинарник Go для macOS и Linux. Для сборки нужен компилятор C (SQLite через cgo).
 
-- `main.go` и `cli*.go` — CLI; `db.go` и `schema.sql` — реестр SQLite. Записи идут через `DB.Tx`
-  (`BEGIN IMMEDIATE`), связанные чтения — через `DB.Snapshot`. Не держи транзакцию при вызове SDK.
-- `queue.go`, `lifecycle.go`, `inventory.go`, `requests.go` — правила пула. При правках `run.go` и
+- Корневой `main.go` передаёт управление `internal/devlease`. В этом пакете `cli*.go` — CLI,
+  `db.go` и `schema.sql` — реестр SQLite. Записи идут через `DB.Tx` (`BEGIN IMMEDIATE`),
+  связанные чтения — через `DB.Snapshot`. Не держи транзакцию при вызове SDK.
+- `internal/guard` разбирает команды Bash без доступа к БД. Владение устройствами проверяет
+  `internal/devlease/hook.go` только по запросу хука. `internal/launchagent` управляет автозапуском macOS.
+- В `internal/devlease` файлы `queue.go`, `lifecycle.go`, `inventory.go`, `requests.go` задают правила пула. При правках `run.go` и
   `owned*.go` проверяй аварийное завершение, вложенный запуск и сохранение блокировки до остановки группы.
 - Изменение поведения начинай с теста. Пиши Go Doc для экспортируемых имён, объясняй инварианты
   владения и блокировок. Формат и проверки: `golangci-lint fmt`, `golangci-lint run` (v2.16.0),
@@ -15,7 +18,7 @@
   DEVLEASE_DIR и DEVLEASE_FAKE_FILE. Не обращайся к реальным устройствам и кэшам в тестах.
 - Веб-страница не должна принимать от браузера путь или команду. Кэши — фиксированный список,
   POST требует заголовок `X-Devlease` и локальный `Host`. После изменения панели пересобери
-  `src/devlease/dashboard.html` из `web/` и затем бинарник.
+  `internal/devlease/dashboard.html` из `web/` и затем бинарник.
 - Навык, который читают агенты, — `skills/devlease/SKILL.md`; обновляй его при любом изменении
   команд, кодов выхода и лимитов.
 - Хук `PreToolUse` анализирует текст shell-команд, поэтому правки файлов с упоминанием запрещённых

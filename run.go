@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"os"
 	"os/signal"
@@ -76,34 +77,51 @@ func inherited(db *DB, s selector, value string) (*Lease, error) {
 	if err != nil {
 		return nil, err
 	}
-	if r.I("pid") <= 1 || r.S("pid_start") == "" {
+	pid, start := r.I("pid"), r.S("pid_start")
+	if !liveAncestor(pid, start) {
 		return nil, refused
 	}
-	deadline := time.Now().Add(time.Second)
-	pid := os.Getppid()
-	for n := 0; n < 128 && pid > 1 && time.Until(deadline) > 0; n++ {
-		parent, start, zombie, ok := processInfo(pid, min(time.Until(deadline), 200*time.Millisecond))
-		if !ok || zombie {
-			break
+	var lease *Lease
+	err = db.Tx(func() error {
+		d, err := db.One(`SELECT d.* FROM leases l JOIN devices d ON d.id=l.device_id WHERE l.id=? AND l.run_owner=1 AND l.pid=? AND l.pid_start=? AND l.released_at IS NULL AND l.expires_at>? AND d.present=1`, id, pid, start, now())
+		if err != nil {
+			return err
 		}
-		if pid == r.I("pid") && start == r.S("pid_start") {
-			var lease *Lease
-			err = db.Tx(func() error {
-				d, err := db.One(`SELECT d.* FROM leases l JOIN devices d ON d.id=l.device_id WHERE l.id=? AND l.run_owner=1 AND l.pid=? AND l.pid_start=? AND l.released_at IS NULL AND l.expires_at>? AND d.present=1`, id, pid, start, now())
-				if err != nil {
-					return err
-				}
-				if d == nil || !s.matches(deviceFromRow(d)) {
-					return refused
-				}
-				lease, err = leaseView(db, id)
-				return err
-			})
-			return lease, err
+		if d == nil || !s.matches(deviceFromRow(d)) {
+			return refused
 		}
-		pid = parent
+		lease, err = leaseView(db, id)
+		return err
+	})
+	return lease, err
+}
+
+func liveAncestor(owner int, birth string) bool {
+	if owner <= 1 || birth == "" {
+		return false
 	}
-	return nil, refused
+	for pid, start := range liveAncestors(time.Second) {
+		if pid == owner {
+			return start == birth
+		}
+	}
+	return false
+}
+
+// Walk the same bounded chain for run inheritance and hook authorization.
+// A missing link is not evidence that a different process owns the lease.
+func liveAncestors(budget time.Duration) iter.Seq2[int, string] {
+	return func(yield func(int, string) bool) {
+		deadline := time.Now().Add(budget)
+		pid := os.Getppid()
+		for n := 0; n < 128 && pid > 1 && time.Until(deadline) > 0; n++ {
+			parent, start, zombie, ok := processInfo(pid, min(time.Until(deadline), 200*time.Millisecond))
+			if !ok || zombie || !yield(pid, start) {
+				return
+			}
+			pid = parent
+		}
+	}
 }
 
 // Nested runs exchange an absolute system monotonic deadline, not Go's

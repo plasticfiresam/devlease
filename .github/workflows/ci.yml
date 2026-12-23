@@ -24,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # Include the last Python implementation for parity tests.
+          fetch-depth: 0 # Include the target revision for Go resource comparisons.
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -43,15 +43,12 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: web
         run: bun install --frozen-lockfile --ignore-scripts
-      - name: Test Go, integrations and Python parity; enforce combined coverage
+      - name: Test Go and client contracts; enforce combined coverage
         shell: bash
         run: |
-          baseline="$RUNNER_TEMP/python-baseline"
-          mkdir "$baseline"
-          git archive 6cc9d406bec3004431a9f397b32b9e5226e051d8 src/devlease | tar -xf - -C "$baseline"
           options=()
           if [[ "$RUNNER_OS" == Linux ]]; then options+=(--browser); fi
-          python3 scripts/check_coverage.py --baseline "$baseline" --output "$RUNNER_TEMP/coverage.out" "${options[@]}"
+          python3 scripts/check_coverage.py --output "$RUNNER_TEMP/coverage.out" "${options[@]}"
       - name: Save combined statement coverage
         if: always()
         uses: actions/upload-artifact@v4
@@ -59,6 +56,23 @@ jobs:
           name: coverage-${{ runner.os }}
           path: ${{ runner.temp }}/coverage.out
           if-no-files-found: ignore
+      - name: Measure release resources against the previous Go revision
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          go build -trimpath -o "$RUNNER_TEMP/candidate" .
+          options=()
+          if [[ -n "$BASE_SHA" && ! "$BASE_SHA" =~ ^0+$ ]]; then
+            git rev-parse --verify "$BASE_SHA^{commit}"
+            if git cat-file -e "$BASE_SHA:go.mod" 2>/dev/null; then
+              mkdir "$RUNNER_TEMP/base"
+              git archive "$BASE_SHA" | tar -xf - -C "$RUNNER_TEMP/base"
+              (cd "$RUNNER_TEMP/base" && go build -trimpath -o "$RUNNER_TEMP/previous" .)
+              options+=(--baseline-binary "$RUNNER_TEMP/previous")
+            fi
+          fi
+          python3 scripts/check_resources.py --binary "$RUNNER_TEMP/candidate" "${options[@]}"
       - name: Verify the standalone executable outside the checkout
         run: |
           GOBIN="$RUNNER_TEMP/bin" go install .

@@ -17,7 +17,7 @@ def run(*command, cwd=ROOT, **environment):
     subprocess.run(command, cwd=cwd, env={**os.environ, **environment}, check=True)
 
 
-def collect(work, baseline, browser):
+def collect(work, browser):
     """Use a fresh directory per suite so stale counters cannot mask a regression."""
     sources = []
 
@@ -34,14 +34,9 @@ def collect(work, baseline, browser):
         '-exec', f'env "GOCOVERDIR={unit}"', './...', '-args', f'-test.gocoverdir={unit}',
         GORACE='atexit_sleep_ms=0')
     covered = work / 'devlease'
-    plain = work / 'release' / 'devlease'
     run('go', 'build', '-trimpath', '-cover', '-covermode=atomic', '-o', covered, '.')
     run(sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-v',
         DEVLEASE_BIN=str(covered), GOCOVERDIR=source('integration'))
-    # Never measure the cost of writing coverage files as CLI or hook latency.
-    run('go', 'build', '-trimpath', '-o', plain, '.')
-    run(sys.executable, 'scripts/parity.py', '--baseline', baseline, '--binary', covered,
-        '--resource-binary', plain, GOCOVERDIR=source('parity'))
     if browser:
         run('bun', 'test', '--timeout', '15000', cwd=ROOT / 'web',
             DEVLEASE_BIN=str(covered), GOCOVERDIR=source('browser'))
@@ -85,12 +80,11 @@ def check(profile):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--baseline', required=True, type=Path, help='Python checkout for parity tests')
     parser.add_argument('--output', required=True, type=Path, help='merged Go text profile')
     parser.add_argument('--browser', action='store_true', help='also run the Chrome suite (requires Bun)')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='devlease-coverage-') as scratch:
-        sources = collect(Path(scratch).resolve(), args.baseline.resolve(), args.browser)
+        sources = collect(Path(scratch).resolve(), args.browser)
         merge(sources, args.output.resolve())
     check(args.output.resolve())
 

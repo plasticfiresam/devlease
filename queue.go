@@ -71,11 +71,11 @@ type reservation struct {
 }
 type ticket struct {
 	reservation
-	id             int
-	holder, launch string
-	birth          any
-	started        time.Time
-	contended      bool
+	id                        int
+	holder, launch, hookOwner string
+	birth                     any
+	started                   time.Time
+	contended                 bool
 }
 
 // attempt enqueues and selects under the same writer reservation. Older
@@ -168,8 +168,8 @@ func (t *ticket) grant(db *DB, d Device) (*Lease, error) {
 	}
 	at := now()
 	result, err := db.Exec(`INSERT INTO leases(device_id,lease_port,holder,pid,note,acquired_at,
-		expires_at,pid_start,run_owner,wait_seconds,context) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		d.ID, port, t.holder, pid, t.note, at, at+t.ttl, t.birth, t.run, time.Since(t.started).Seconds(), t.launch)
+		expires_at,pid_start,run_owner,wait_seconds,context,hook_owner) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		d.ID, port, t.holder, pid, t.note, at, at+t.ttl, t.birth, t.run, time.Since(t.started).Seconds(), t.launch, t.hookOwner)
 	if err != nil {
 		return nil, err
 	}
@@ -287,12 +287,16 @@ func acquire(ctx context.Context, db *DB, req reservation) (lease *Lease, err er
 	if err = syncDevices(ctx, db, req.kind, false); err != nil {
 		return nil, err
 	}
+	owner, err := json.Marshal(captureHookOwner(req.pid))
+	if err != nil {
+		return nil, err
+	}
 	launch := launchContext()
 	data, err := json.Marshal(launch)
 	if err != nil {
 		return nil, err
 	}
-	t := ticket{reservation: req, holder: holder(), launch: string(data), started: time.Now()}
+	t := ticket{reservation: req, holder: holder(), launch: string(data), hookOwner: string(owner), started: time.Now()}
 	if req.pid == os.Getpid() {
 		t.birth = launch["pid_start"]
 	} else if req.pid > 0 {

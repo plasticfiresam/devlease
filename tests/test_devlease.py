@@ -1038,7 +1038,7 @@ class Lifecycle(Base):
             self.assertLess(time.monotonic() - start, 1)
             event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "xcrun simctl boot UDID-PAD"}})
             blocked_registry = self.cli("hook", "pretool", input=event, timeout=2)
-            self.assertEqual(blocked_registry.returncode, 0)
+            self.assertEqual(blocked_registry.returncode, 2)
             self.assertIn("REGISTRY_UNAVAILABLE", blocked_registry.stderr)
             # The probe verifies hook delivery, which does not need a writer lock.
             event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "devlease hook probe"}})
@@ -2078,11 +2078,110 @@ class Hook(Base):
         self.cli("release", str(lease["lease"]))
         self.assertEqual(self.hook("xcrun simctl boot UDID-PAD").returncode, 2)
 
-    def test_listing_shutting_down_and_devlease_itself_are_allowed(self):
+    def test_same_holder_and_lease_number_do_not_authorize_another_process(self):
+        # The short-lived owner exits, but a manual lease must survive until release.
+        owner = subprocess.run([sys.executable, "-c",
+                                "import subprocess,sys; subprocess.run(sys.argv[1:], check=True)",
+                                str(BINARY), "acquire", "--kind", "ios", "--ttl", "5m", "--device", "UDID-PAD"],
+                               capture_output=True, text=True, env=self.env, check=True)
+        lease = json.loads(owner.stdout)
+        self.env["DEVLEASE_LEASE"] = str(lease["lease"])
+        for command in ("xcrun simctl boot UDID-PAD", "xcrun simctl shutdown UDID-PAD",
+                        "flutter run -d UDID-PAD", 'xcrun simctl boot "iPad Pro 11-inch (M5)"'):
+            with self.subTest(command=command):
+                result = self.hook(command)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("LEASE_NOT_OWNED", result.stderr)
+        self.assertEqual(self.cli("release", str(lease["lease"])).returncode, 0)
+
+    def test_manual_lease_checks_process_birth_and_session(self):
+        self.env["ORCA_SESSION_ID"] = "shared-launcher"
+        self.env["CLAUDE_SESSION_ID"] = "owner"
+        lease = self.acquire("--device", "UDID-PAD")
+        command = "xcrun simctl boot UDID-PAD"
+        self.assertEqual(self.hook(command).returncode, 0)
+        event = json.dumps({"tool_name": "Bash", "session_id": "different",
+                            "tool_input": {"command": command}})
+        self.assertEqual(self.cli("hook", "pretool", input=event).returncode, 2)
+        self.env["CLAUDE_SESSION_ID"] = "different"
+        self.assertEqual(self.hook(command).returncode, 2)
+        self.env["CLAUDE_SESSION_ID"] = "owner"
+        state = json.loads(self.cli("status", "--json").stdout)
+        active = next(d["lease"] for d in state["devices"] if d["lease"])
+        self.assertEqual(json.loads(active["context"])["session_id"], "shared-launcher")
+        self.assertNotIn("owner", json.loads(active["context"]).values())
+        self.assertNotIn("hook_owner", active)
+        self.assertNotIn("hook_owner", json.loads(self.cli("history", "--json").stdout)[0])
+        with contextlib.closing(sqlite3.connect(self.dir / "state/devlease.db")) as db, db:
+            db.execute("UPDATE leases SET hook_owner=json_set(hook_owner, '$.start', 'reused') WHERE id=?",
+                       (lease["lease"],))
+        self.assertEqual(self.hook(command).returncode, 2)
+
+    def test_pid_bound_and_run_owners_must_be_live_ancestors(self):
+        command = "xcrun simctl boot UDID-PAD"
+        event = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+        lease = self.acquire("--device", "UDID-PAD", "--pid", str(os.getpid()))
+        self.assertEqual(self.hook(command).returncode, 0)
+        self.cli("release", str(lease["lease"]))
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                              stdin=subprocess.PIPE, env=self.env) as other:
+            try:
+                self.acquire("--device", "UDID-PAD", "--pid", str(other.pid))
+                self.assertEqual(self.hook(command).returncode, 2)
+            finally:
+                other.stdin.close()
+        # A run descendant is authorized without trusting a copied ID.
+        result = self.cli("run", "--kind", "ios", "--ttl", "5m", "--device", "UDID-PAD",
+                          "--wait", "1s", "--", sys.executable, "-c",
+                          "import subprocess,sys; subprocess.run(sys.argv[2:], input=sys.argv[1], text=True, check=True)",
+                          event, str(BINARY), "hook", "pretool", timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_own_lease_does_not_authorize_an_ambiguous_device_name(self):
+        data = json.loads(self.fake.read_text())
+        for device in data["devices"]:
+            device["name"] = "shared"
+        self.fake.write_text(json.dumps(data))
+        self.acquire("--device", "UDID-PAD")
+        self.assertEqual(self.hook("flutter run -d shared").returncode, 2)
+        self.assertEqual(self.hook("flutter run -d UDID-PAD").returncode, 0)
+
+    def test_listing_and_devlease_itself_are_allowed(self):
         self.cli("status")
-        for cmd in ("xcrun simctl list devices", "xcrun simctl shutdown UDID-PAD",
+        for cmd in ("xcrun simctl list devices",
                     "devlease acquire --kind ios --ttl 5m --device UDID-PAD", "ls"):
             self.assertEqual(self.hook(cmd).returncode, 0, cmd)
+
+    def test_package_paths_are_not_tools_and_prefixes_do_not_hide_device_work(self):
+        state = self.env["DEVLEASE_DIR"]
+        for index, command in enumerate(("go test ./internal/adb", "go test ./internal/ios-deploy",
+                        "git add tools/adb", "npm run test -- ./flutter", "echo adb",
+                        "bash -c 'go test ./internal/adb'",
+                        'go test ./internal/adb -ldflags "-X main.version=$(git describe --tags)"',
+                        "DEVLEASE_HOLDER=agent devlease acquire --kind ios --device UDID-PAD --ttl 5m",
+                        "env DEVLEASE_HOLDER=agent /opt/bin/devlease acquire --kind ios --device UDID-PAD --ttl 5m")):
+            with self.subTest(command=command):
+                self.env["DEVLEASE_DIR"] = f"{state}-{index}"
+                result = self.hook(command)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertFalse(Path(self.env["DEVLEASE_DIR"]).exists())
+        self.env["DEVLEASE_DIR"] = state
+        self.cli("status")
+        for command in ('scrcpy -s emulator-5554', '"$ADB" -s emulator-5554 shell ls',
+                        'S=emulator-5554; "$ADB" -s "$S" shell ls',
+                        'S=emulator-5554; out="$($ADB -s $S shell wm size)"',
+                        'bash -c \'/opt/sdk/flutter run -d UDID-PAD\'',
+                        'out="$(/opt/sdk/simctl boot UDID-PAD)"',
+                        '/opt/platform-tools/adb -s emulator-5554 shell ls',
+                        '/opt/bin/flutter run -d UDID-PAD',
+                        'out="$(xcrun simctl boot UDID-PAD)"',
+                        'out="$(xcrun simctl boot UDID-PAD)" devlease status',
+                        'echo "$(/opt/platform-tools/adb -s emulator-5554 shell ls)"',
+                        'env X=1 /opt/bin/adb -s emulator-5554 shell ls',
+                        'DEVLEASE_HOLDER=a devlease status && scrcpy -s emulator-5554'):
+            with self.subTest(command=command):
+                self.assertEqual(self.hook(command).returncode, 2, command)
+        self.assertEqual(self.hook("DEVLEASE_HOLDER=a devlease acquire --kind ios --device UDID-PAD --ttl 5m").returncode, 0)
 
     def test_android_serial_and_avd_name_are_recognised(self):
         self.cli("status")
@@ -2165,13 +2264,24 @@ class Hook(Base):
         self.assertIn("stop device work", direct.stderr.lower())
         self.assertEqual(self.log(), [])
 
-    def test_broken_registry_lets_commands_through(self):
+    def test_broken_registry_blocks_only_commands_requiring_a_check(self):
         (self.dir / "state").mkdir()
         (self.dir / "state" / "devlease.db").write_text("not a database")
-        self.assertEqual(self.hook("xcrun simctl create X Y Z").returncode, 0)
+        for command in ("go test ./...", "npm run build", "git push", "git pull", "go install ./...",
+                        "test -d build", "npm install", "git status -s", "echo run", "go test ./internal/adb"):
+            out = self.hook(command)
+            self.assertEqual((out.returncode, out.stdout, out.stderr), (0, "", ""), command)
+        for command in ("xcrun simctl create X Y Z", "go test ./... && xcrun simctl boot UDID-PAD",
+                        "npm run build; adb -s emulator-5554 shell ls", "flutter run -d UDID-PAD",
+                        "emulator -avd Pixel", "xcodebuild test -destination id=UDID-PAD",
+                        'scrcpy -s emulator-5554', '"$ADB" -s emulator-5554 shell ls',
+                        "echo 'test' && devlease status | adb -s emulator-5554 shell ls"):
+            out = self.hook(command)
+            self.assertEqual(out.returncode, 2, command)
+            self.assertIn("REGISTRY_UNAVAILABLE", out.stderr)
 
 
-class Web(Base):
+class WebFixture(Base):
     def setUp(self):
         super().setUp()
         self.commands = self.dir / "sdk-commands"
@@ -2236,6 +2346,8 @@ class Web(Base):
             with e:
                 return e.code, json.loads(e.read())
 
+
+class Web(WebFixture):
     def test_invalid_memory_intervals_keep_the_dashboard_available(self):
         config = Path(self.env["HOME"]) / ".devlease" / "config.yaml"
         config.parent.mkdir(exist_ok=True)

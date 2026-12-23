@@ -118,6 +118,7 @@ func TestHookFastPathSkipsOSChecksWithExistingRegistry(t *testing.T) {
 	}
 	for _, command := range []string{
 		"git status", "git status --short", "ls", "go build ./...",
+		"go test ./...", "npm run build", "git push", "npm install",
 		"pwd && git diff --stat", "cat 'file with spaces' | wc -l",
 		"glab mr create --description 'Example: xcrun simctl create X Y Z'",
 	} {
@@ -180,7 +181,7 @@ func TestHookBrokenRegistryIsDiagnosticForDeviceCommandsAndProbe(t *testing.T) {
 	for _, command := range []string{"xcrun simctl create X Y Z", "adb -s emulator-5554 shell ls", "devlease hook probe"} {
 		input := `{"tool_name":"Bash","tool_input":{"command":` + hookJSON(command) + `}}`
 		code, stderr := hookTestEvent(t, "pretool", input)
-		if code != 0 || !strings.Contains(stderr, "REGISTRY_UNAVAILABLE") || !strings.Contains(stderr, "ordinary commands remain allowed") {
+		if code != 2 || !strings.Contains(stderr, "REGISTRY_UNAVAILABLE") {
 			t.Errorf("%q: exit %d, stderr %q", command, code, stderr)
 		}
 		if strings.Contains(stderr, "GUARD_VERIFIED") {
@@ -192,8 +193,8 @@ func TestHookBrokenRegistryIsDiagnosticForDeviceCommandsAndProbe(t *testing.T) {
 	}
 }
 
-func TestHookMalformedInputDoesNotBlockTool(t *testing.T) {
-	if code, stderr := hookTestEvent(t, "pretool", "{broken"); code != 0 || !strings.Contains(stderr, "REGISTRY_UNAVAILABLE") {
+func TestHookMalformedInputCannotAuthorizeWork(t *testing.T) {
+	if code, stderr := hookTestEvent(t, "pretool", "{broken"); code != 2 || !strings.Contains(stderr, "INVALID_HOOK_INPUT") {
 		t.Fatalf("exit %d, stderr %q", code, stderr)
 	}
 }

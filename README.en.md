@@ -39,10 +39,10 @@ go install .
 Add `$(go env GOPATH)/bin` to `PATH` unless you set `GOBIN`. Only the `devlease`
 executable is needed at runtime; it includes SQLite and the dashboard.
 
-When upgrading from Python, let active runs finish first. Check `command -v devlease`
-and the path used by your hook. Keep the same `DEVLEASE_DIR`; no database conversion is
-needed. If using a LaunchAgent, run `devlease service install` with the new executable
-and your previous port. To roll back, restore the previous executable and reinstall the service.
+Before upgrading, finish active leases and back up `DEVLEASE_DIR`. Check `command -v devlease`
+and the path used by your hook. If using a LaunchAgent, run `devlease service install` with
+the new executable and your previous port. Only the Go version is supported. Do not run
+two different services on the same registry.
 
 ## Quick start
 
@@ -161,21 +161,22 @@ python3 -m unittest discover -s tests -v
 ```
 
 Use `golangci-lint` v2.16.0 as in CI. It runs gofumpt and goimports and checks error handling,
-function complexity and Go doc comments. Only tests need Python 3.11+. To run the complete
-parity and coverage checks:
+function complexity and Go doc comments. Only tests need Python 3.11+. For coverage and resources:
 
 ```sh
-baseline=$(mktemp -d)
-git archive 6cc9d406bec3004431a9f397b32b9e5226e051d8 src/devlease | tar -xf - -C "$baseline"
-python3 scripts/check_coverage.py --baseline "$baseline" --output "$baseline/coverage.out"
-go tool cover -func="$baseline/coverage.out"
+report=$(mktemp)
+python3 scripts/check_coverage.py --output "$report"
+go tool cover -func="$report"
+go build -trimpath -o devlease .
+python3 scripts/check_resources.py --binary ./devlease
 ```
 
 CI requires at least 90% Go statement coverage on each OS. The combined profile includes
-Go tests with `-race`, integration tests and Python parity checks. Linux CI adds `--browser`
+Go tests with `-race` and CLI, hook and HTTP integration contracts. Linux CI adds `--browser`
 for Chrome tests (install the `web/` dependencies first when running locally).
-Resource comparisons use an uninstrumented binary. To run just the parity checks,
-use `python3 scripts/parity.py --baseline "$baseline"`.
+Hook latency and memory measurements use uninstrumented builds. If the PR target or previous
+`main` revision already contains Go, CI compares medians against that binary (limit 1.5×).
+Otherwise it reports standalone measurements. Locally, add `--baseline-binary /path/to/previous` to compare.
 
 Rebuild the executable after updating the packaged page.
 

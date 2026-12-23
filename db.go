@@ -19,7 +19,7 @@ import (
 //go:embed schema.sql
 var schema string
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 var (
 	defaults = map[string]int{"max_ttl": 1800, "limit_ios": 2, "limit_android": 2, "max_devices_ios": 8, "max_devices_android": 4, "min_free_gb": 20, "history_retention_days": 14, "port": 7788}
@@ -288,6 +288,12 @@ func (db *DB) migrate() error {
 	return db.Tx(func() error {
 		var v int
 		if err := db.QueryRow("PRAGMA user_version").Scan(&v); err != nil || v >= schemaVersion {
+			return err
+		}
+		if v == 2 {
+			// Do not rebuild AUTOINCREMENT tables: pruning may have removed
+			// the highest issued ID. Old leases have no guard ownership proof.
+			_, err := db.Exec("ALTER TABLE leases ADD COLUMN hook_owner TEXT; PRAGMA user_version=3")
 			return err
 		}
 		// Older registries predate AUTOINCREMENT and lifecycle columns. Copy only

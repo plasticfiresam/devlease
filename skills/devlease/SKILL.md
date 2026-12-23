@@ -61,6 +61,12 @@ devlease run --kind android --ttl 5m --boot --note "check test package" -- \
 install or upgrade test, inspect the package **on the leased device** before changing it. If
 there is an installation you cannot replace, release it and use a suitable QA device.
 
+The guard checks known pool targets against the live process, not just the lease ID or holder
+label. For `run` or `acquire --pid`, the owner must be a live ancestor with matching birth time.
+For plain `acquire`, the same immediate parent must launch acquisition and the hook. A conflicting
+session label also prevents access. If the runner changes processes between calls, prefer one
+`devlease run --boot` around the work. The hook inspects command text, not external scripts.
+
 For several shell calls, use the same task-private directory for `lease.json`. Save only stdout:
 queue messages and errors go to stderr. Piping through `tail` can hide a failed acquisition.
 
@@ -240,8 +246,8 @@ by `--wait` and does not repeat a failed backend call.
 
 `REGISTRY_UNAVAILABLE` from the CLI exits 1. Stop device work, restore access and verify
 `devlease status --json`, then the separate hook probe. Commands without device operations
-skip registry and process checks. For commands requiring inspection, the hook reports registry
-failures but allows the command, with a 0.2-second SQLite wait and no backend shutdown calls.
+skip registry and process checks. For commands requiring inspection, the hook refuses on
+registry failure (exit 2), with a 0.2-second SQLite wait and no backend shutdown calls.
 This does not verify the guard or authorize device work. Process ancestry and locks on macOS
 and Linux coordinate trusted local processes, not hostile users with database or
 process-control access.
@@ -271,6 +277,8 @@ does not establish the source.
 | `waiting` on stderr | Acquisition is queued; let that call wait. Do not poll, create a device, or use someone else's lease. |
 | `INHERITED_LEASE_REFUSED`, exit 2 | Parent unverified or incompatible; return to its run and inspect status. Leave that environment before separate work. |
 | `CLEANUP_PENDING`, release exit 1 | Fix the backend, confirm any hung call finished, retry the old release and inspect status JSON; the device stays unavailable. |
+| `LEASE_NOT_OWNED` | Stop. Check `devlease status --json`; never release another holder's lease. Use your own `devlease run --boot` for a new operation. |
+| `INVALID_HOOK_INPUT` | Stop device work. Report the invalid event to the runner owner and repeat the separate probe after repair. |
 | `REGISTRY_UNAVAILABLE` | Stop device work, restore access, then check status and the separate probe. Ordinary commands remain allowed by the hook. |
 | `75` with the registry wait-timeout diagnostic | No lease was acquired; report the timeout. A retry or another compatible selector must respect the queue. |
 | `124` with the registry lease-expiry diagnostic from `run` | Command stopped; a top-level run releases its lease, a nested run preserves its parent. Check cleanup before continuing. |

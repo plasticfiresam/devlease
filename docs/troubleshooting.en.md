@@ -14,6 +14,8 @@ Check the diagnostic on stderr, not just the exit code. Use `devlease status --j
 | `GUARD_NOT_VERIFIED`, CLI exit 1 | Stop device work and report the missing runner hook; after it is connected, repeat the separate probe. |
 | Unknown probe, unknown refusal, success, or missing interception text | Guard unverified; stop device work and report the full diagnostic. |
 | `DEVICE_NOT_LEASED` | Acquire first. An unambiguous hint uses the actual kind and native id, includes `--boot`, and quotes shell arguments; Android serials map to the AVD id. For ambiguity, colliding selectors or control characters, use `devlease status --json` and choose an unambiguous target. |
+| `LEASE_NOT_OWNED` | Do not use another holder's device. Check `devlease status --json`. If the caller changes, release only your own lease and use `devlease run --boot`. |
+| `INVALID_HOOK_INPUT` | Check that the runner sends a valid Bash JSON event, then retry the separate probe. |
 | `DIRECT_CREATION_FORBIDDEN` | Check `devlease status --json`; if none fits, consult `devlease request-device --help` and supply kind, name, profile, OS and reason. |
 
 ## Queue and lease issues

@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS leases(
   cleanup_error TEXT,
   wait_seconds REAL,
   context TEXT,
+  hook_owner TEXT,
   cleanup_failures INTEGER NOT NULL DEFAULT 0,
   cleanup_retry_at REAL NOT NULL DEFAULT 0
 );

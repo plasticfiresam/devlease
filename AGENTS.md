@@ -2,13 +2,14 @@
 
 `devlease` — один бинарник Go для macOS и Linux. Для сборки нужен компилятор C (SQLite через cgo).
 
-- `main.go` и `cli*.go` — CLI; `db.go` и `schema.sql` — совместимый реестр SQLite. Записи идут через `DB.Tx`
+- `main.go` и `cli*.go` — CLI; `db.go` и `schema.sql` — реестр SQLite. Записи идут через `DB.Tx`
   (`BEGIN IMMEDIATE`), связанные чтения — через `DB.Snapshot`. Не держи транзакцию при вызове SDK.
 - `queue.go`, `lifecycle.go`, `inventory.go`, `requests.go` — правила пула. При правках `run.go` и
   `owned*.go` проверяй аварийное завершение, вложенный запуск и сохранение блокировки до остановки группы.
 - Изменение поведения начинай с теста. Пиши Go Doc для экспортируемых имён, объясняй инварианты
   владения и блокировок. Формат и проверки: `golangci-lint fmt`, `golangci-lint run` (v2.16.0),
-  `go test -race ./...`. Сравнение с последней Python-версией — `scripts/parity.py` (см. README).
+  `go test -race ./...`. Проверяй поведение по контрактам Go, а не по предыдущей реализации.
+  Команды проверки покрытия и ресурсов — в README.
 - Для интеграции:
   `go build -o devlease .` и `python3 -m unittest discover -s tests -v`. Используй временные HOME,
   DEVLEASE_DIR и DEVLEASE_FAKE_FILE. Не обращайся к реальным устройствам и кэшам в тестах.

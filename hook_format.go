@@ -22,10 +22,9 @@ func hookDiagnostic(stderr io.Writer, reason string) {
 }
 
 func hookUnavailable(stderr io.Writer, err error) int {
-	hookDiagnostic(stderr, fmt.Sprintf("REGISTRY_UNAVAILABLE: %v. Guard check was not completed; "+
-		"ordinary commands remain allowed. Stop device work, restore registry access, "+
+	hookDiagnostic(stderr, fmt.Sprintf("REGISTRY_UNAVAILABLE: %v. Command refused. Restore registry access, "+
 		"then retry devlease status --json and the separate devlease hook probe.", err))
-	return 0
+	return 2
 }
 
 func hookCreationReason(label string) string {

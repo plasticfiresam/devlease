@@ -14,6 +14,7 @@ type hookDevice struct {
 	kind     string
 	port     int
 	leased   bool
+	owned    bool
 }
 
 // hookPlan retains shell boundaries and classification from one lexer pass.
@@ -23,6 +24,7 @@ type hookPlan struct {
 	parts    []hookPart
 	relevant bool
 	probe    bool
+	session  string
 }
 
 type hookPart struct {
@@ -41,8 +43,8 @@ func hookParse(command string) hookPlan {
 	hookCommands(command, func(words []string, separator byte) bool {
 		text := strings.Join(words, " ")
 		part := hookPart{words: words, text: text, separator: separator}
-		if len(words) != 0 && !hookDevleaseWord(words[0]) {
-			part.creation, part.deviceUse = hookCreation(text), hookHasUse(text)
+		if name := hookExecutable(words); len(words) != 0 && name != "devlease" {
+			part.creation, part.deviceUse = hookCreation(text), hookHasUse(name, text)
 		}
 		plan.relevant = plan.relevant || part.creation != "" || part.deviceUse
 		plan.parts = append(plan.parts, part)
@@ -54,13 +56,13 @@ func hookParse(command string) hookPlan {
 // hookCheck evaluates the already parsed plan without I/O. Assignments persist
 // only in their shell scope; devlease itself is responsible for commands it runs.
 func hookCheck(plan hookPlan, devices []hookDevice) string {
-	known := make(map[string]bool, len(devices)*3)
-	active := make(map[string]bool, len(devices)*3)
+	// A permitted device must not mask a colliding name, ID or serial.
+	// Each blocked alias records whether any matching device has a foreign lease.
+	blocked := make(map[string]bool, len(devices)*3)
 	for _, device := range devices {
-		for _, name := range device.names() {
-			known[name] = true
-			if device.leased {
-				active[name] = true
+		if !device.owned {
+			for _, name := range device.names() {
+				blocked[name] = blocked[name] || device.leased
 			}
 		}
 	}
@@ -68,7 +70,7 @@ func hookCheck(plan hookPlan, devices []hookDevice) string {
 	for _, part := range plan.parts {
 		if len(part.words) > 0 {
 			variables := scopes[len(scopes)-1]
-			if reason := hookCheckPart(part, variables, active, known, devices); reason != "" {
+			if reason := hookCheckPart(part, variables, blocked, devices); reason != "" {
 				return reason
 			}
 			hookAssignments(part.words, variables)
@@ -97,7 +99,7 @@ func (d hookDevice) names() []string {
 	return []string{d.nativeID, d.name}
 }
 
-func hookCheckPart(part hookPart, variables map[string]string, active, known map[string]bool, devices []hookDevice) string {
+func hookCheckPart(part hookPart, variables map[string]string, blocked map[string]bool, devices []hookDevice) string {
 	if part.creation != "" {
 		return hookCreationReason(part.creation)
 	}
@@ -105,10 +107,19 @@ func hookCheckPart(part hookPart, variables map[string]string, active, known map
 		return ""
 	}
 	idle := make(map[string]bool)
+	foreign := false
 	add := func(token string) {
-		if known[token] && !active[token] {
+		if leased, denied := blocked[token]; denied {
+			foreign = foreign || leased
 			idle[token] = true
 		}
+	}
+	for _, word := range part.words {
+		// The token scan below splits quoted display names at spaces.
+		if _, value, ok := strings.Cut(word, "="); ok {
+			word = value
+		}
+		add(strings.Trim(word, `"'`))
 	}
 	hookTokens(part.text, func(r rune) bool { return hookWordRune(r) || r == '.' || r == ':' || r == '-' }, add)
 	hookVariables(part.text, func(name string) {
@@ -116,14 +127,34 @@ func hookCheckPart(part hookPart, variables map[string]string, active, known map
 			add(value)
 		}
 	})
+	if foreign {
+		return "LEASE_NOT_OWNED: cannot verify ownership of the active device lease. " +
+			"Use devlease status --json and run device work inside your own devlease run --boot."
+	}
 	if len(idle) == 0 {
 		return ""
 	}
 	return hookUnleased(idle, devices)
 }
 
-func hookDevleaseWord(word string) bool {
-	return word[strings.LastIndexByte(word, '/')+1:] == "devlease"
+// Only the executable can exempt a devlease command. Keep the original
+// words for assignment scope, including a standalone list of assignments.
+func hookExecutable(words []string) string {
+	for _, word := range words {
+		if hookAssignmentEnd(word) >= 0 {
+			// A substitution runs before the prefixed executable.
+			if strings.Contains(word, "$(") || strings.ContainsRune(word, '`') {
+				return ""
+			}
+			continue
+		}
+		word = strings.Trim(word, `"'`)
+		name := word[strings.LastIndexByte(word, '/')+1:]
+		if name != "env" && name != "command" && name != "exec" {
+			return name
+		}
+	}
+	return ""
 }
 
 func hookCreation(part string) string {
@@ -179,16 +210,57 @@ func hookSequence(s string, words ...string) bool {
 	return false
 }
 
-func hookHasUse(part string) bool {
-	found := false
-	hookTokens(part, func(r rune) bool { return hookWordRune(r) || r == '-' }, func(token string) {
-		switch token {
-		case "boot", "install", "uninstall", "launch", "spawn", "terminate", "openurl", "push", "pull", "erase", "privacy",
-			"run", "test", "attach", "-avd", "-destination", "--device-id", "-d", "-s", "shell", "logcat":
-			found = true
+// Generic verbs and short flags are common in unrelated builds. Require
+// a device tool or a device-specific selector in the same shell part.
+func hookHasUse(name, part string) bool {
+	switch name {
+	case "adb", "scrcpy", "ios-deploy", "ideviceinstaller":
+		return true
+	}
+	// Keep argument paths intact, even when some other argument is a
+	// substitution. Only executables get their directory stripped.
+	for fragment := range strings.FieldsFuncSeq(part, hookCommandBoundary) {
+		if hookDeviceFragment(name, fragment) {
+			return true
 		}
-	})
-	return found
+	}
+	return false
+}
+
+func hookCommandBoundary(r rune) bool {
+	return r == '(' || r == ')' || r == '`' || r == ';' || r == '&' || r == '|' || r == '\n'
+}
+
+func hookDeviceFragment(name, fragment string) bool {
+	mobile := name == "flutter" || name == "xcodebuild" || name == "simctl" || name == "devicectl"
+	dynamic := strings.HasPrefix(name, "$")
+	command := true
+	var operation, short, serial bool
+	for token := range strings.FieldsFuncSeq(fragment, hookArgumentBoundary) {
+		if command {
+			token = token[strings.LastIndexByte(token, '/')+1:]
+			dynamic = dynamic || strings.HasPrefix(token, "$")
+		}
+		command = token == "-c" || token == "-lc" || token == "sudo" || token == "xcrun"
+		switch token {
+		case "adb", "scrcpy", "ios-deploy", "ideviceinstaller", "simctl", "flutter", "xcodebuild", "emulator", "devicectl":
+			mobile = true
+		case "run-ios", "run-android", "-avd", "-destination", "--device-id", "--udid", "--device":
+			return true
+		case "-d", "-s":
+			short = true
+		case "boot", "shutdown", "install", "uninstall", "launch", "spawn", "terminate", "openurl",
+			"push", "pull", "erase", "privacy", "run", "test", "drive", "attach", "shell", "logcat":
+			operation = true
+		default:
+			serial = serial || strings.HasPrefix(token, "emulator-")
+		}
+	}
+	return mobile && (operation || short) || short && (serial || dynamic)
+}
+
+func hookArgumentBoundary(r rune) bool {
+	return !hookWordRune(r) && r != '-' && r != '/' && r != '.' && r != '$'
 }
 
 // hookAssignments records persistent assignments, not temporary command prefixes.

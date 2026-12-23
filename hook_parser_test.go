@@ -8,7 +8,7 @@ import (
 func hookTestPool() []hookDevice {
 	return []hookDevice{
 		{nativeID: "UDID-PAD", name: "iPad", kind: "ios"},
-		{nativeID: "UDID-PHONE", name: "iPhone", kind: "ios", leased: true},
+		{nativeID: "UDID-PHONE", name: "iPhone", kind: "ios", leased: true, owned: true},
 		{nativeID: "Pixel_8_API_35", name: "Pixel", kind: "android", port: 5554},
 	}
 }
@@ -21,7 +21,7 @@ func TestHookCreationAndLeaseDecisions(t *testing.T) {
 		{"xcrun simctl boot UDID-PAD", "DEVICE_NOT_LEASED"},
 		{"adb -s emulator-5554 shell ls", "DEVICE_NOT_LEASED"},
 		{"xcrun simctl boot UDID-PHONE", ""},
-		{"xcrun simctl shutdown UDID-PAD", ""},
+		{"xcrun simctl shutdown UDID-PAD", "DEVICE_NOT_LEASED"},
 		{"devlease run -- sh -c 'adb -s emulator-5554 shell ls'", ""},
 		{"/path/devlease run -- xcrun simctl create X Y Z", ""},
 		{"echo reboot UDID-PAD", ""},

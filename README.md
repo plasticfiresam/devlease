@@ -40,10 +40,10 @@ go install .
 Добавьте `$(go env GOPATH)/bin` в `PATH`, если не задан свой `GOBIN`. Для запуска
 нужен только бинарник `devlease`: в него включены SQLite и веб-панель.
 
-При переходе с Python дождитесь завершения активных запусков. Проверьте `command -v devlease`
-в терминале и путь в настройках хука. Сохраните прежний `DEVLEASE_DIR`: перенос базы не нужен.
-Если использовали LaunchAgent, выполните `devlease service install` новым бинарником
-с прежним портом. Для отката верните прежний исполняемый файл и переустановите сервис.
+Перед обновлением завершите активные аренды и сохраните резервную копию `DEVLEASE_DIR`.
+Проверьте `command -v devlease` в терминале и путь в настройках хука. Если использовали
+LaunchAgent, выполните `devlease service install` новым бинарником с прежним портом.
+Поддерживается только версия на Go; не запускайте два разных сервиса на одном реестре.
 
 ## Быстрый старт
 
@@ -164,20 +164,22 @@ python3 -m unittest discover -s tests -v
 
 Используйте `golangci-lint` v2.16.0, как в CI. Он запускает gofumpt и goimports, проверяет
 обработку ошибок, сложность функций и комментарии Go Doc. Python 3.11+ нужен только для тестов.
-Для полного прогона с проверкой паритета и покрытия выполните:
+Для проверки покрытия и ресурсов:
 
 ```sh
-baseline=$(mktemp -d)
-git archive 6cc9d406bec3004431a9f397b32b9e5226e051d8 src/devlease | tar -xf - -C "$baseline"
-python3 scripts/check_coverage.py --baseline "$baseline" --output "$baseline/coverage.out"
-go tool cover -func="$baseline/coverage.out"
+report=$(mktemp)
+python3 scripts/check_coverage.py --output "$report"
+go tool cover -func="$report"
+go build -trimpath -o devlease .
+python3 scripts/check_resources.py --binary ./devlease
 ```
 
-CI требует не менее 90% покрытия операторов Go на каждой ОС. В общий профиль входят
-Go-тесты с `-race`, интеграционные тесты и сравнение с Python. На Linux CI добавляет
+CI требует не менее 90% покрытия операторов Go на каждой ОС. В профиль входят
+Go-тесты с `-race` и интеграционные тесты контрактов CLI, хука и HTTP. На Linux CI добавляет
 `--browser` для тестов Chrome (локально сначала установите зависимости `web/`).
-Ресурсы сравниваются на обычном бинарнике без счётчиков. Для отдельной проверки
-паритета используйте `python3 scripts/parity.py --baseline "$baseline"`.
+Замеры времени хука и памяти выполняются без счётчиков покрытия. Если в целевой ревизии PR
+или предыдущей версии `main` уже есть Go, CI сравнивает медианы с её бинарником (предел 1,5×).
+Иначе выводит только замеры. Локально для сравнения добавьте `--baseline-binary /path/to/previous`.
 
 После изменения готовой страницы пересоберите бинарник.
 

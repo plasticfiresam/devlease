@@ -35,7 +35,7 @@ func exactDevice(db *DB, kind, nativeID string) (int, error) {
 
 func availableDevice(db *DB, id int) (Device, error) {
 	row, err := db.One(`SELECT d.*, EXISTS(SELECT 1 FROM leases WHERE device_id=d.id AND
-		(released_at IS NULL OR cleanup_pending=1)) AS busy FROM devices d WHERE id=? AND present=1`, id)
+		`+busyLease+`) AS busy FROM devices d WHERE id=? AND present=1`, id)
 	if err != nil {
 		return Device{}, err
 	}
@@ -72,7 +72,7 @@ func (l *deviceLocks) reserve(db *DB, d Device, port int, idle *idleObservation)
 			return bad("device assignment changed; retry the operation")
 		}
 		rows, err := db.All(`SELECT id, EXISTS(SELECT 1 FROM leases WHERE device_id=d.id AND
-			(released_at IS NULL OR cleanup_pending=1)) AS busy FROM devices d
+			`+busyLease+`) AS busy FROM devices d
 			WHERE id=? OR (?='android' AND kind='android' AND port IN (?,?)) ORDER BY id`, d.ID, d.Kind, d.Port, port)
 		if err != nil {
 			return err

@@ -38,7 +38,7 @@ func newIdleMonitor() *idleMonitor {
 }
 
 func idleBusy(db *DB) (map[int]bool, error) {
-	rows, err := db.All("SELECT device_id FROM leases WHERE released_at IS NULL OR cleanup_pending=1")
+	rows, err := db.All("SELECT device_id FROM leases WHERE " + busyLease)
 	if err != nil {
 		return nil, err
 	}

@@ -1,5 +1,6 @@
 """Run the real CLI, hook and web service against a fake device list in a temp directory."""
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -1053,6 +1054,20 @@ class Lifecycle(Base):
             self.assertEqual(acquire.stdout, "")
         self.assertEqual(self.rows(), [])
 
+    def test_signal_during_shutdown_cannot_replace_the_completed_command(self):
+        run, resume = self.delayed_cleaner(
+            "run", "--kind", "ios", "--device", "UDID-PAD", "--ttl", "1m", "--boot",
+            "--", sys.executable, "-c", "raise SystemExit(42)")
+        run.terminate()
+        resume.touch()
+        _, err = run.communicate(timeout=5)
+        self.assertEqual(run.returncode, 42, err)
+        result = self.rows("lease_runs")[-1]
+        self.assertEqual((result["reason"], result["exit_code"], result["signal"]),
+                         ("command-exited", 42, None))
+        self.assertEqual(self.rows()[-1]["cleanup_pending"], 0)
+        self.assertEqual(self.log(), ["boot UDID-PAD", "shutdown UDID-PAD"])
+
     def test_interrupt_during_boot_preserves_exit_code_and_history(self):
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=sig):
@@ -1154,6 +1169,33 @@ class Lifecycle(Base):
         self.assertNotEqual(status.returncode, 0)
         self.assertEqual(status.stdout, "")
         self.assertTrue(status.stderr)
+
+    def test_waiting_for_sdk_serials_does_not_hold_the_registry_writer(self):
+        self.assertEqual(self.cli("status", "--json").returncode, 0)
+        # Discovery is cached. Hold the serial override read open until an
+        # independent client has acquired the SQLite writer reservation.
+        fifo = self.dir / "serials"
+        os.mkfifo(fifo)
+        self.env["DEVLEASE_FAKE_FILE"] = str(fifo)
+        process = self.popen("acquire", "--kind", "ios", "--device", "UDID-PAD", "--ttl", "1m")
+        self.addCleanup(self.stop_process, process)
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError as exc:
+                if exc.errno != errno.ENXIO or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.01)
+        with os.fdopen(fd, "w") as stream:
+            with contextlib.closing(sqlite3.connect(self.dir / "state/devlease.db", timeout=.2)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.rollback()
+            json.dump({"serials": {"UDID-PAD": "overridden"}}, stream)
+        stdout, stderr = process.communicate(timeout=3)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(json.loads(stdout)["serial"], "overridden")
 
     def test_signal_while_queued_removes_the_waiter_without_starting_a_command(self):
         lease = self.acquire("--device", "UDID-PAD")

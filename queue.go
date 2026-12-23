@@ -71,6 +71,7 @@ type reservation struct {
 }
 type ticket struct {
 	reservation
+	overrides                 serialOverrides
 	id                        int
 	holder, launch, hookOwner string
 	birth                     any
@@ -80,11 +81,16 @@ type ticket struct {
 
 // attempt enqueues and selects under the same writer reservation. Older
 // waiters only take priority for devices that also match their selectors.
-func (t *ticket) attempt(db *DB) (*Lease, error) {
+func (t *ticket) attempt(ctx context.Context, db *DB) (*Lease, error) {
 	t.contended = false
 	var lease *Lease
 	err := withReap(db, time.Second, func() error {
-		devices, err := db.All(`SELECT *,EXISTS(SELECT 1 FROM leases WHERE device_id=devices.id AND (released_at IS NULL OR cleanup_pending=1)) AS busy FROM devices WHERE kind=? AND present=1 ORDER BY name`, t.kind)
+		// BEGIN IMMEDIATE may have waited behind another writer. Don't
+		// acquire and then shut down a device on behalf of a cancelled client.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		devices, err := db.All(`SELECT *,EXISTS(SELECT 1 FROM leases WHERE device_id=devices.id AND `+busyLease+`) AS busy FROM devices WHERE kind=? AND present=1 ORDER BY name`, t.kind)
 		if err != nil {
 			return err
 		}
@@ -116,9 +122,15 @@ func (t *ticket) attempt(db *DB) (*Lease, error) {
 			return err
 		}
 		lease, err = t.assign(db, devices)
-		return err
+		if err != nil {
+			return err
+		}
+		return ctx.Err()
 	})
-	return lease, err
+	if err != nil {
+		return nil, err
+	}
+	return lease, nil
 }
 
 func (t *ticket) assign(db *DB, devices []Row) (*Lease, error) {
@@ -188,7 +200,7 @@ func (t *ticket) grant(db *DB, d Device) (*Lease, error) {
 	if _, err = db.Exec("DELETE FROM waiters WHERE id=?", t.id); err != nil {
 		return nil, err
 	}
-	return leaseView(db, int(id))
+	return leaseView(db, int(id), t.overrides)
 }
 
 func (t *ticket) waiting(db *DB) error {
@@ -296,7 +308,10 @@ func acquire(ctx context.Context, db *DB, req reservation) (lease *Lease, err er
 	if err != nil {
 		return nil, err
 	}
-	t := ticket{reservation: req, holder: holder(), launch: string(data), hookOwner: string(owner), started: time.Now()}
+	t := ticket{
+		reservation: req, holder: holder(), launch: string(data), hookOwner: string(owner),
+		overrides: loadSerialOverrides(), started: time.Now(),
+	}
 	if req.pid == os.Getpid() {
 		t.birth = launch["pid_start"]
 	} else if req.pid > 0 {
@@ -355,7 +370,7 @@ func (t *ticket) await(ctx context.Context, db *DB, deadline time.Time) (*Lease,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		lease, err := t.attempt(db)
+		lease, err := t.attempt(ctx, db)
 		if err != nil || lease != nil {
 			return lease, err
 		}

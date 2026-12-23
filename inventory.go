@@ -94,7 +94,7 @@ func syncDevices(ctx context.Context, db *DB, kind string, force bool) error {
 // Probe before taking SQLite's writer lock. Retain the former AVD's lock
 // until COMMIT: discovery must not reassign the port during a late shutdown.
 func androidPorts(ctx context.Context, db *DB, inventory []Device, locks *[]*os.File) (map[int]int, []int, error) {
-	rows, err := db.All(`SELECT id,native_id,port,EXISTS(SELECT 1 FROM leases WHERE device_id=devices.id AND (released_at IS NULL OR cleanup_pending=1)) AS busy FROM devices WHERE kind='android' AND port IS NOT NULL`)
+	rows, err := db.All(`SELECT id,native_id,port,EXISTS(SELECT 1 FROM leases WHERE device_id=devices.id AND ` + busyLease + `) AS busy FROM devices WHERE kind='android' AND port IS NOT NULL`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -184,7 +184,7 @@ func registerDevices(ctx context.Context, db *DB, kind string, inventory []Devic
 // updateInventory reconciles one platform atomically with pending creations.
 func updateInventory(db *DB, kind string, inventory []Device, freed map[int]int, ports []int) error {
 	for port, id := range freed {
-		if _, err := db.Exec(`UPDATE devices SET port=NULL WHERE id=? AND port=? AND NOT EXISTS (SELECT 1 FROM leases WHERE device_id=devices.id AND (released_at IS NULL OR cleanup_pending=1))`, id, port); err != nil {
+		if _, err := db.Exec(`UPDATE devices SET port=NULL WHERE id=? AND port=? AND NOT EXISTS (SELECT 1 FROM leases WHERE device_id=devices.id AND `+busyLease+`)`, id, port); err != nil {
 			return err
 		}
 	}
@@ -241,7 +241,7 @@ func updateInventory(db *DB, kind string, inventory []Device, freed map[int]int,
 	return err
 }
 
-func leaseView(db *DB, id int) (*Lease, error) {
+func leaseView(db *DB, id int, overrides serialOverrides) (*Lease, error) {
 	var l Lease
 	var port *int
 	err := db.QueryRow(`SELECT l.id,d.kind,d.name,d.native_id,d.profile,d.os,l.expires_at,l.holder,
@@ -261,7 +261,7 @@ func leaseView(db *DB, id int) (*Lease, error) {
 		d.Port = *port
 	}
 	if l.Kind != "android" || port != nil {
-		value := serial(d)
+		value := overrides.resolve(d)
 		l.Serial = &value
 	}
 	return &l, nil
@@ -272,6 +272,7 @@ func requests(db *DB) ([]Row, error) {
 }
 
 func state(db *DB) (Row, error) {
+	overrides := loadSerialOverrides()
 	out := Row{}
 	err := db.Snapshot(func() error {
 		at := now()
@@ -281,7 +282,7 @@ func state(db *DB) (Row, error) {
 			l.id AS lease_id,l.holder,l.pid,l.note,l.acquired_at,l.expires_at,l.released_at,l.end_reason,
 			l.pid_start,l.run_owner,l.cleanup_pending,l.cleanup_shutdown,l.cleanup_error,l.wait_seconds,l.context
 			FROM devices d LEFT JOIN (SELECT device_id,MAX(id) AS lease_id FROM leases
-			WHERE released_at IS NULL OR cleanup_pending=1 GROUP BY device_id) busy ON busy.device_id=d.id
+			WHERE ` + busyLease + ` GROUP BY device_id) busy ON busy.device_id=d.id
 			LEFT JOIN leases l ON l.id=busy.lease_id LEFT JOIN settings last ON last.key='last_lease_' || d.id
 			WHERE d.present=1 ORDER BY d.kind,d.name`)
 		if err != nil {
@@ -297,7 +298,7 @@ func state(db *DB) (Row, error) {
 				}
 				caches[device.Kind] = cache
 			}
-			item := Row{"serial": serial(device), "lease": nil, "runtime": cache.view(device.Kind, device.NativeID, at)}
+			item := Row{"serial": overrides.resolve(device), "lease": nil, "runtime": cache.view(device.Kind, device.NativeID, at)}
 			for _, k := range []string{"id", "kind", "native_id", "name", "profile", "os", "port", "present", "last_lease_id"} {
 				item[k] = d[k]
 				delete(d, k)

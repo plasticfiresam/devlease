@@ -173,6 +173,7 @@ JSON response: creation can still return `failed`. For `request-device`, `failed
 
 `run` also passes through the child’s exit code. In particular, `75` and `124` alone do not
 prove a timeout. Check stderr and timing: the child can print similar messages too.
+A signal received during device release does not change the completed command's exit code.
 
 - `devlease: no <kind> device became free in <wait>` — the command never started.
 - `devlease: lease <number> ran out, stopping the command` — the lease expired during execution.

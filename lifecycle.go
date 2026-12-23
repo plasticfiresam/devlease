@@ -146,7 +146,7 @@ func renew(db *DB, id int, ttl float64) (*Lease, error) {
 	if !active {
 		return nil, bad("lease %d is not active (expired or released)", id)
 	}
-	return leaseView(db, id)
+	return leaseView(db, id, loadSerialOverrides())
 }
 
 // release ends a lease exactly once. A repeated release may retry pending
@@ -187,7 +187,7 @@ func release(db *DB, id int, shutdown bool, source string) (*Lease, error) {
 	if _, err = cleanDue(db, source, id, nil, nil, time.Now().Add(30*time.Second)); err != nil {
 		return nil, err
 	}
-	return leaseView(db, id)
+	return leaseView(db, id, loadSerialOverrides())
 }
 
 // cleanupTarget captures the device and port that were eligible before lock

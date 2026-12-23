@@ -81,6 +81,7 @@ func inherited(db *DB, s selector, value string) (*Lease, error) {
 	if !liveAncestor(pid, start) {
 		return nil, refused
 	}
+	overrides := loadSerialOverrides()
 	var lease *Lease
 	err = db.Tx(func() error {
 		d, err := db.One(`SELECT d.* FROM leases l JOIN devices d ON d.id=l.device_id WHERE l.id=? AND l.run_owner=1 AND l.pid=? AND l.pid_start=? AND l.released_at IS NULL AND l.expires_at>? AND d.present=1`, id, pid, start, now())
@@ -90,7 +91,7 @@ func inherited(db *DB, s selector, value string) (*Lease, error) {
 		if d == nil || !s.matches(deviceFromRow(d)) {
 			return refused
 		}
-		lease, err = leaseView(db, id)
+		lease, err = leaseView(db, id, overrides)
 		return err
 	})
 	return lease, err
@@ -141,7 +142,7 @@ func (s interruption) Error() string { return syscall.Signal(s).String() }
 
 // runReservation installs cancellation before entering the queue so that one
 // signal has the same exit semantics during waiting, boot and command execution.
-func runReservation(db *DB, r reservation, command []string) (code int, err error) {
+func runReservation(db *DB, r reservation, command []string) (int, error) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
 	signals := make(chan os.Signal, 1)
@@ -152,15 +153,6 @@ func runReservation(db *DB, r reservation, command []string) (code int, err erro
 		case s := <-signals:
 			cancel(interruption(s.(syscall.Signal)))
 		case <-ctx.Done():
-		}
-	}()
-	defer func() {
-		var sig interruption
-		if errors.As(context.Cause(ctx), &sig) {
-			code = 128 + int(sig)
-			if errors.Is(err, context.Canceled) {
-				err = nil
-			}
 		}
 	}()
 	return reserveAndRun(ctx, db, r, command)
@@ -178,34 +170,34 @@ func reserveAndRun(ctx context.Context, db *DB, r reservation, command []string)
 	} else {
 		lease, err = acquire(ctx, db, r)
 	}
-	if err != nil {
-		return 0, err
-	}
-	id := lease.ID
 	var outcome *RunOutcome
 	var runID int
 	defer func() {
+		// Freeze the outcome before journaling and release. A signal while
+		// shutdown is in progress must not change the command's exit code.
+		cause := context.Cause(ctx)
+		var sig interruption
+		interrupted := errors.As(cause, &sig)
+		if interrupted {
+			code = 128 + int(sig)
+			if errors.Is(err, context.Canceled) {
+				err = nil
+			}
+		}
+		if lease == nil {
+			return
+		}
 		if runID != 0 {
-			if err != nil && outcome == nil {
-				outcome = &RunOutcome{Reason: "startup-error", ExitCode: intPtr(1)}
-			}
-			var sig interruption
-			if errors.As(context.Cause(ctx), &sig) {
-				if outcome == nil {
-					outcome = &RunOutcome{}
-				}
-				outcome.Reason, outcome.ExitCode, outcome.Signal = "interrupted", intPtr(128+int(sig)), intPtr(int(sig))
-			}
-			if e := runFinished(db, runID, outcome); e != nil && err == nil {
+			if e := runFinished(db, runID, finalOutcome(outcome, sig, err)); e != nil && err == nil {
 				err = e
 			}
 		}
-		if !borrowed && (r.run || err != nil || ctx.Err() != nil) {
+		if !borrowed && (r.run || err != nil || cause != nil) {
 			source := "run"
 			if !r.run {
 				source = "boot-failed"
 			}
-			result, e := release(db, id, true, source)
+			result, e := release(db, lease.ID, true, source)
 			if e != nil && err == nil {
 				err = e
 			}
@@ -214,14 +206,31 @@ func reserveAndRun(ctx context.Context, db *DB, r reservation, command []string)
 			}
 		}
 	}()
+	if err != nil {
+		return 0, err
+	}
 	if r.run {
-		runID, err = runCreated(db, id, borrowed)
+		runID, err = runCreated(db, lease.ID, borrowed)
 		if err != nil {
 			return 0, err
 		}
 	}
 	code, outcome, err = executeLease(ctx, db, r, command, lease, borrowed)
 	return code, err
+}
+
+// Preserve the supervisor's timing information even when the owner received
+// a signal. A failed launch may have no supervisor result at all.
+func finalOutcome(outcome *RunOutcome, sig interruption, err error) *RunOutcome {
+	if sig != 0 {
+		if outcome == nil {
+			outcome = &RunOutcome{}
+		}
+		outcome.Reason, outcome.ExitCode, outcome.Signal = "interrupted", intPtr(128+int(sig)), intPtr(int(sig))
+	} else if err != nil && outcome == nil {
+		return &RunOutcome{Reason: "startup-error", ExitCode: intPtr(1)}
+	}
+	return outcome
 }
 
 func executeLease(ctx context.Context, db *DB, r reservation, command []string, lease *Lease, borrowed bool) (int, *RunOutcome, error) {
@@ -254,7 +263,10 @@ func executeLease(ctx context.Context, db *DB, r reservation, command []string, 
 	if !r.run {
 		return 0, nil, emit(lease)
 	}
-	env := append(os.Environ(), "DEVLEASE_DEVICE="+lease.NativeID, "DEVLEASE_SERIAL="+serial(d),
+	if lease.Serial == nil {
+		return 1, nil, fmt.Errorf("lease %d has no assigned device serial", id)
+	}
+	env := append(os.Environ(), "DEVLEASE_DEVICE="+lease.NativeID, "DEVLEASE_SERIAL="+*lease.Serial,
 		"DEVLEASE_LEASE="+strconv.Itoa(id), "DEVLEASE_RUN_DEADLINE="+strconv.FormatFloat(start+budget, 'f', -1, 64))
 	return runCommand(ctx, db, id, d.ID, deadline, command, env)
 }

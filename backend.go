@@ -8,10 +8,12 @@ import (
 )
 
 func serial(d Device) string {
-	if path := os.Getenv("DEVLEASE_FAKE_FILE"); path != "" {
-		if value, ok := backendFakeSerial(path, d.NativeID); ok {
-			return value
-		}
+	return loadSerialOverrides().resolve(d)
+}
+
+func (overrides serialOverrides) resolve(d Device) string {
+	if value, ok := overrides[d.NativeID]; ok {
+		return value
 	}
 	if d.Kind == "android" {
 		return fmt.Sprintf("emulator-%d", d.Port)

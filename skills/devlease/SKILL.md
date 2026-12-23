@@ -196,7 +196,8 @@ still work; renewal does not enlarge an already established run command budget.
 `run` stops its own command group on TTL, SIGINT, SIGTERM and SIGHUP, and a separate supervisor
 also stops it if the CLI owner is killed with SIGKILL. Descendants that intentionally detach
 into a separate group/session are unsupported. Signal status is `128 + signal`; command startup
-failure is 127. After a hard crash, the next registry call reaps a confirmed dead owner or waits
+failure is 127. A signal received during release does not replace the completed command's exit code.
+After a hard crash, the next registry call reaps a confirmed dead owner or waits
 for TTL. The nested run does not automatically release the parent on any of these paths.
 
 The command and its supervisor share a private group. The live owner also kills that group if

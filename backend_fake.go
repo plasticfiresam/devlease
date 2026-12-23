@@ -80,17 +80,24 @@ func backendListFake(path, kind string) ([]Device, error) {
 	return found, nil
 }
 
-func backendFakeSerial(path, nativeID string) (string, bool) {
+// Capture one immutable set of fixture overrides before entering SQLite.
+// Production serials need no SDK calls or per-device file reads.
+type serialOverrides map[string]string
+
+func loadSerialOverrides() serialOverrides {
+	path := os.Getenv("DEVLEASE_FAKE_FILE")
+	if path == "" {
+		return nil
+	}
 	backendFakeMu.Lock()
 	defer backendFakeMu.Unlock()
 	data, err := backendFakeData(path)
 	if err != nil {
 		// Serial formatting cannot report fixture errors. Discovery and device
 		// operations report them; an unreadable override does not replace the ID.
-		return "", false
+		return nil
 	}
-	value, ok := data.Serials[nativeID]
-	return value, ok
+	return data.Serials
 }
 
 func backendObserveFake(path, kind string, inventory []Device) (map[string]runtimeObservation, error) {

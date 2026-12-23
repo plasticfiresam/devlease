@@ -37,7 +37,7 @@ func ownershipRecoveryNotStarted(t *testing.T, marker string) {
 func ownershipRecoveryLease(t *testing.T, db *DB) *Lease {
 	t.Helper()
 	historyTestExec(t, db, "INSERT INTO leases(id,device_id,holder,acquired_at,expires_at) VALUES(1,1,'recovery',?,?)", now(), now()+60)
-	lease, err := leaseView(db, 1)
+	lease, err := leaseView(db, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

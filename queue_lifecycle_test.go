@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/mattn/go-sqlite3"
 )
 
 func TestEarlierCompatibleWaiterKeepsPriority(t *testing.T) {
@@ -31,6 +32,59 @@ func TestEarlierCompatibleWaiterKeepsPriority(t *testing.T) {
 	waiters, err := db.All("SELECT holder FROM waiters")
 	if err != nil || len(waiters) != 1 || waiters[0].S("holder") != "first" {
 		t.Fatalf("timed-out caller damaged the queue: %v, %v", waiters, err)
+	}
+}
+
+func TestCancellationDuringWriterContentionCannotGrant(t *testing.T) {
+	db, m, _, _ := idleTestDB(t, false)
+	idleScan(t, m, db, "ios")
+	writer, err := openDB(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if err := writer.begin("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancel exactly as SQLite prepares the retry, then let that retry take
+	// the writer lock. No wall-clock delay or scheduler ordering is required.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	var unlockErr error
+	err = conn.Raw(func(driver any) error {
+		driver.(*sqlite3.SQLiteConn).RegisterAuthorizer(func(action int, op, _, _ string) int {
+			if action == sqlite3.SQLITE_TRANSACTION && op == "BEGIN" {
+				attempts++
+				if attempts == 2 {
+					cancel()
+					_, unlockErr = writer.Exec("ROLLBACK")
+				}
+			}
+			return sqlite3.SQLITE_OK
+		})
+		return nil
+	})
+	if closeErr := conn.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ticket{reservation: reservation{selector: selector{kind: "ios"}, ttl: 60}, started: time.Now()}
+	lease, err := req.await(ctx, db, time.Now().Add(time.Second))
+	if unlockErr != nil || !errors.Is(err, context.Canceled) || lease != nil {
+		t.Fatalf("cancelled request: lease=%v error=%v unlock=%v", lease, err, unlockErr)
+	}
+	row, err := db.One(`SELECT (SELECT COUNT(*) FROM leases)+(SELECT COUNT(*) FROM waiters)+
+		(SELECT COUNT(*) FROM lease_events) AS writes`)
+	if err != nil || row.I("writes") != 0 {
+		t.Fatalf("cancelled request published state: %v, %v", row, err)
 	}
 }
 
@@ -107,7 +161,7 @@ func TestFailedExpiryAndReleaseDoNotPartiallyEndLeases(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "registry full") {
 				t.Fatalf("lost registry failure: %v", err)
 			}
-			current, err := leaseView(db, lease.ID)
+			current, err := leaseView(db, lease.ID, nil)
 			if err != nil || current.ReleasedAt != nil || current.CleanupPending {
 				t.Fatalf("partial termination: %+v, %v", current, err)
 			}
@@ -119,7 +173,7 @@ func TestFailedExpiryAndReleaseDoNotPartiallyEndLeases(t *testing.T) {
 			} else if _, err := release(db, lease.ID, true, "release"); err != nil {
 				t.Fatal(err)
 			}
-			current, err = leaseView(db, lease.ID)
+			current, err = leaseView(db, lease.ID, nil)
 			if err != nil || current.EndReason == nil || *current.EndReason != cause || current.CleanupPending {
 				t.Fatalf("retry: %+v, %v", current, err)
 			}

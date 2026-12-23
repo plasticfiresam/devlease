@@ -21,6 +21,10 @@ var schema string
 
 const schemaVersion = 3
 
+// Keep the predicate identical to the leases_busy partial index. An ended
+// lease reserves its device until cleanup has been confirmed.
+const busyLease = `(released_at IS NULL OR cleanup_pending=1)`
+
 var (
 	defaults = map[string]int{"max_ttl": 1800, "limit_ios": 2, "limit_android": 2, "max_devices_ios": 8, "max_devices_android": 4, "min_free_gb": 20, "history_retention_days": 14, "port": 7788}
 	kinds    = []string{"ios", "android"}

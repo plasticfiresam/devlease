@@ -225,8 +225,32 @@ func ownedTestOwner(t *testing.T) (*exec.Cmd, *net.UnixListener, net.Conn, int) 
 	return command, listener, connection, observer
 }
 
+// EOF and the last token close can precede the kernel retiring the orphan's
+// process group. Only ESRCH proves it exited without help from test cleanup.
+func ownedTestAwaitGroupExit(t *testing.T, pgid int) {
+	t.Helper()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		exists, err := ownedGroupExists(pgid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !exists {
+			return
+		}
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			t.Fatalf("orphaned process group %d survived owner death", pgid)
+		}
+	}
+}
+
 func TestOwnedKilledOwnerBeforeGateCannotLaunchWork(t *testing.T) {
-	owner, listener, _, _ := ownedTestOwner(t)
+	owner, listener, _, observer := ownedTestOwner(t)
 	if err := owner.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
@@ -238,6 +262,7 @@ func TestOwnedKilledOwnerBeforeGateCannotLaunchWork(t *testing.T) {
 	if err := waitOwnedToken(records[0], time.Now().Add(2*time.Second)); err != nil {
 		t.Fatal(err)
 	}
+	ownedTestAwaitGroupExit(t, observer)
 	if err := listener.SetDeadline(time.Now().Add(30 * time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +273,7 @@ func TestOwnedKilledOwnerBeforeGateCannotLaunchWork(t *testing.T) {
 }
 
 func TestOwnedKilledOwnerDoesNotLeaveSignalIgnoringOrphans(t *testing.T) {
-	owner, listener, control, _ := ownedTestOwner(t)
+	owner, listener, control, observer := ownedTestOwner(t)
 	if _, err := control.Write([]byte{'S'}); err != nil {
 		t.Fatal(err)
 	}
@@ -264,6 +289,7 @@ func TestOwnedKilledOwnerDoesNotLeaveSignalIgnoringOrphans(t *testing.T) {
 	if _, err := connection.Read(one[:]); !errors.Is(err, io.EOF) {
 		t.Fatalf("SIGKILL owner left a live orphan: %v", err)
 	}
+	ownedTestAwaitGroupExit(t, observer)
 }
 
 func TestOwnedOwnerAndObserverCrashRetainsRecoverableOwnership(t *testing.T) {

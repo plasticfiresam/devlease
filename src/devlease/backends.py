@@ -290,6 +290,11 @@ class IOS:
     kind = "ios"
 
     def list_devices(self):
+        """Read available iOS simulators and their power state in a single simctl call.
+
+        Keep shutdown and transitional devices in the pool, but only treat an
+        explicit Booted state as evidence for the service's idle timer.
+        """
         data = json.loads(_run(["xcrun", "simctl", "list", "devices", "available", "-j"]))
         found = []
         for runtime, devices in data["devices"].items():
@@ -297,9 +302,17 @@ class IOS:
             if not m:
                 continue
             for d in devices:
-                found.append({"native_id": d["udid"], "name": d["name"],
+                found.append({"native_id": d["udid"], "name": d["name"], "booted": d.get("state") == "Booted",
                               "profile": ios_profile(d["name"]), "os": f"{m[1]}.{m[2]}"})
         return found
+
+    def running_devices(self, inventory):
+        """Return (UDID, None) pairs for booted simulators from this scan.
+
+        iOS devices have stable UDIDs and no console port. Reuse the inventory
+        so registration and idle detection observe the same simulator state.
+        """
+        return [(d["native_id"], None) for d in inventory if d["booted"]]
 
     def boot(self, device, *, lock_fd=None, timeout=300):
         deadline = time.monotonic() + timeout
@@ -375,13 +388,51 @@ class Android:
         if device["port"] not in self.idle_ports({device["port"]}):
             self._verify_avd(sdk_tool("platform-tools", "adb"), device, time.monotonic() + 3, None)
 
+    def running_devices(self, inventory):
+        """Return (AVD name, actual console port) pairs for online Android emulators.
+
+        An AVD launched manually need not use the registry's assigned port. Match
+        only emulator serials in adb's device state, never physical or offline
+        transports. Resolve each name independently: an unavailable console
+        invalidates that observation, not the other emulators. The monitor
+        intersects the results with the pool and shutdown verifies the name
+        again before issuing a kill.
+        """
+        if not inventory:
+            return []
+        adb = sdk_tool("platform-tools", "adb")
+        listing = _run([adb, "devices"], timeout=3)
+        running = []
+        for port in re.findall(r"^emulator-([0-9]+)[ \t]+device\b", listing, re.M):
+            try:
+                name = self._avd_name(adb, f"emulator-{port}", 3)
+            except BackendError as e:
+                print(f"devlease: cannot identify emulator-{port}: {e}", file=sys.stderr)
+                continue
+            running.append((name, int(port)))
+        return running
+
+    def _avd_name(self, adb, serial, timeout, lock_fd=None, absent=None):
+        """Read the console's first response line, excluding the trailing OK.
+
+        The caller supplies the remaining command budget and, for protected
+        operations, the device lock inherited by adb. Only an explicitly
+        allowed absence diagnostic returns None; other command errors propagate.
+        """
+        output = _run([adb, "-s", serial, "emu", "avd", "name"], timeout=timeout,
+                      lock_fd=lock_fd, already_stopped=absent)
+        return None if output is None else output.partition("\n")[0].strip()
+
     def _verify_avd(self, adb, device, deadline, lock_fd, *, absent=None):
+        """Confirm the expected AVD still owns the serial within the caller's deadline.
+
+        Return False for a confirmed, allowed absence. A different or empty
+        name is an error, never permission to act on a recycled console port.
+        """
         serial = self.serial(device)
-        output = _run([adb, "-s", serial, "emu", "avd", "name"],
-                      timeout=max(.001, deadline - time.monotonic()), lock_fd=lock_fd, already_stopped=absent)
-        if output is None:
+        name = self._avd_name(adb, serial, max(.001, deadline - time.monotonic()), lock_fd, absent)
+        if name is None:
             return False
-        name = output.partition("\n")[0].strip()
         if name != device["native_id"]:
             raise BackendError(f"{serial}: expected AVD {device['native_id']}, got {name or 'unknown'}")
         return True
@@ -497,6 +548,24 @@ class Fake:
 
     def list_devices(self):
         return [d for d in self._data()["devices"] if d["kind"] == self.kind]
+
+    def running_devices(self, inventory):
+        """Reconstruct running devices without calling host tools in tests.
+
+        Start with the fixture's manual boots, then replay CLI boot and shutdown
+        records in order. Intersect with this platform's current inventory so
+        removed devices cannot keep an idle timer alive.
+        """
+        running = {d["native_id"] for d in inventory if d.get("booted")}
+        log = self.path.with_suffix(".log")
+        if log.exists():
+            for line in log.read_text().splitlines():
+                action, _, name = line.partition(" ")
+                if action == "boot":
+                    running.add(name)
+                elif action == "shutdown":
+                    running.discard(name)
+        return [(d["native_id"], d.get("port")) for d in inventory if d["native_id"] in running]
 
     def boot(self, device, *, lock_fd=None, timeout=300):
         self._log(f"boot {device['native_id']}")

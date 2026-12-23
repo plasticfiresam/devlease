@@ -252,7 +252,22 @@ def sync(con, kind: str, force=False, backend=None) -> float:
     if row and not force and time.time() - float(row["value"]) < 60:
         return float(row["value"]) + 60
     backend = backend or backends.get(kind)
-    found = {d["native_id"]: d for d in backend.list_devices()}
+    return register_devices(con, backend, backend.list_devices())
+
+
+def register_devices(con, backend, inventory):
+    """Mirror an already collected platform inventory and return the next scan deadline.
+
+    Unlike ``sync``, this function neither consults the discovery cache nor
+    calls ``list_devices``. The service can therefore use one observation for
+    registration and power state. Probe Android port availability before the
+    write transaction, then recheck reservations while assigning ports. Retain
+    absent devices for lease history and reconcile pending creations by ID.
+    The returned wall-clock time is shared with the CLI's discovery cache.
+    """
+    kind = backend.kind
+    key = f"synced_{kind}"
+    found = {d["native_id"]: d for d in inventory}
     with contextlib.ExitStack() as locks:
         freed, idle = _android_ports(con, backend, found, locks) if kind == "android" else ([], [])
         with tx(con):

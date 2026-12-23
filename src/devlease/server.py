@@ -9,7 +9,7 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import TCPServer
 
-from . import pool, system
+from . import idle, pool, system
 from .db import connect
 from .page import PAGE
 
@@ -121,17 +121,25 @@ def serve(port: int) -> None:
 
 
 def _rescan(stop: threading.Event) -> None:
-    # Platform discovery can block for minutes; never hold up lease expiry.
+    """Run inventory and idle checks independently of HTTP traffic and lease expiry.
+
+    Each platform has its own next scan deadline and observation history. A
+    failed scan discards only that platform's idle timers and retries in one
+    minute. Discovery and shutdown can block, so they must not run in the
+    maintenance thread responsible for expiring leases.
+    """
     due = dict.fromkeys(pool.KINDS, 0)
+    monitors = {kind: idle.Monitor() for kind in pool.KINDS}
     while not stop.is_set():
         for kind in pool.KINDS:
             if time.time() < due[kind]:
                 continue
             try:
                 with closing(connect()) as con:
-                    due[kind] = pool.sync(con, kind)
+                    due[kind] = monitors[kind].scan(con, kind)
             except (sqlite3.Error, OSError, RuntimeError, ValueError) as e:
-                print(f"devlease: cannot sync {kind}: {e}", file=sys.stderr)
+                monitors[kind] = idle.Monitor()
+                print(f"devlease: cannot scan {kind} for idle devices: {e}", file=sys.stderr)
                 due[kind] = time.time() + 60
         stop.wait(max(0, min(due.values()) - time.time()))
 

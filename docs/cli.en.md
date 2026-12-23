@@ -79,7 +79,7 @@ Use `acquire --pid <PID>` to tie the lease to a specific process.
   after the previous deadline. Renewal does not extend an existing `run` command’s time budget.
 - `devlease release 42` shuts the device down, preserving apps and data.
 - `devlease release 42 --keep-booted` leaves the device running but ends the lease.
-  This flag cannot cancel a shutdown already in progress.
+  This flag cannot cancel a shutdown in progress or prevent [idle shutdown](configuration.en.md#idle-shutdown).
 
 Replace `42` with your own lease number.
 

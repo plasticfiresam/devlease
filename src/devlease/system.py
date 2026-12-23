@@ -8,6 +8,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import service_config
+
 HOME = Path.home()
 
 
@@ -19,6 +21,11 @@ def _out(cmd, timeout=20, *, text=True):
 
 
 def memory() -> dict | None:
+    """Return total and used host RAM in bytes, or None if either probe is unavailable.
+
+    Count free, inactive and speculative pages as available memory. Use the
+    page size reported by vm_stat rather than assuming a CPU architecture.
+    """
     total = int(_out(["sysctl", "-n", "hw.memsize"]).strip() or 0)
     vm = _out(["vm_stat"])
     if not total or not vm:
@@ -30,7 +37,14 @@ def memory() -> dict | None:
 
 
 def processes(limit=8):
-    """Use one process list for both RSS views. Executable names may contain spaces."""
+    """Collect per-device RSS and the largest process groups in one process scan.
+
+    Return a mapping from simulator UDID or AVD name to resident bytes and
+    up to ``limit`` executable names ranked by combined RSS. Processes that
+    cannot be attributed to a device still count toward the host ranking.
+    Return None for an unavailable or unrecognized process listing so the
+    dashboard can retain the previous sample instead of reporting zero use.
+    """
     # Darwin truncates ucomm to 16 bytes. Give comm room for a full path (MAXPATHLEN);
     # ps pads in bytes, so slice the columns before decoding non-ASCII process names.
     title = "EXEC".ljust(1024, "_") if sys.platform == "darwin" else "EXEC"
@@ -60,32 +74,56 @@ def processes(limit=8):
 
 
 class Metrics:
-    """One sampler per server. Never mutate a snapshot while a client serializes it."""
+    """Share on-demand host metrics across all requests to one dashboard server.
+
+    Sampling is driven by requests, not a background timer. The memory interval
+    covers host RAM, per-device RSS and top processes together. Disk capacity
+    has a separate 30-second interval. A single lock serializes refreshes so
+    simultaneous tabs share the same process scan. Published dictionaries are
+    never modified while a request might still be serializing them.
+    """
+
     def __init__(self):
         self._lock = threading.Lock()
-        self._refresh_at = self._disk_at = 0
+        self._memory_at = None
+        self._disk_at = 0
         self._disk = None
         self._sample = None
         self._sampled_at = None
 
     def sample(self):
+        """Return the dashboard fields and wall time of the last complete RAM/RSS sample.
+
+        Compare elapsed monotonic time since the last attempt with the current
+        configuration, so shortening or lengthening the interval takes effect
+        on the next request. Even partial attempts start a new interval. Reuse
+        the last available values for a failed probe, or zeros and empty lists
+        on first use. Neither a partial refresh nor a disk-only update advances
+        the timestamp sent as X-Devlease-Metrics-At (None until first success).
+        """
         with self._lock:
             now = time.monotonic()
-            if now < self._refresh_at:
+            refresh_memory = (self._memory_at is None or
+                              now - self._memory_at >= service_config.memory_refresh_seconds())
+            if not refresh_memory and now < self._disk_at:
                 return self._sample, self._sampled_at
             if now >= self._disk_at:
                 self._disk = shutil.disk_usage("/System/Volumes/Data" if Path("/System/Volumes/Data").exists() else "/")
                 self._disk_at = now + 30
-            ram = memory()
-            procs = processes()
-            self._refresh_at = time.monotonic() + 5
-            if ram is not None and procs is not None:
-                self._sampled_at = time.time()
-            if ram is None:
-                ram = self._sample["memory"] if self._sample else {"total": 0, "used": 0}
-            if procs is None and self._sample:
-                procs = self._sample["device_memory"], self._sample["top"]
-            usage, top = procs or ({}, [])
+            if refresh_memory:
+                ram = memory()
+                procs = processes()
+                self._memory_at = time.monotonic()
+                if ram is not None and procs is not None:
+                    self._sampled_at = time.time()
+                if ram is None:
+                    ram = self._sample["memory"] if self._sample else {"total": 0, "used": 0}
+                if procs is None and self._sample:
+                    procs = self._sample["device_memory"], self._sample["top"]
+                usage, top = procs or ({}, [])
+            else:
+                ram = self._sample["memory"]
+                usage, top = self._sample["device_memory"], self._sample["top"]
             self._sample = {"memory": {**ram,
                                        "disk_total": self._disk.total, "disk_free": self._disk.free},
                             "device_memory": usage, "top": top}

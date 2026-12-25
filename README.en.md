@@ -2,10 +2,10 @@
 
 **Share iOS simulators and Android emulators across AI agents and developers on one machine.**
 
-[Русский](README.md) · [Quick start](#quick-start) · [Examples](examples/) · [Documentation](#documentation)
+[Русский](README.md) · [Installation](#installation) · [Quick start](#quick-start) · [Examples](examples/) · [Documentation](#documentation)
 
 [![CI](https://github.com/plasticfiresam/devlease/actions/workflows/ci.yml/badge.svg)](https://github.com/plasticfiresam/devlease/actions/workflows/ci.yml)
-[![Go 1.24+](https://img.shields.io/badge/Go-1.24%2B-blue)](go.mod)
+[![Latest release](https://img.shields.io/github/v/release/plasticfiresam/devlease)](https://github.com/plasticfiresam/devlease/releases/latest)
 [![MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 Two agents start testing at once. One reinstalls the app on an iPhone while the other is taking
@@ -29,17 +29,59 @@ sequenceDiagram
 
 ## Installation
 
-Build on macOS or Linux with Go 1.24+ and a C compiler (SQLite via cgo).
-For iOS, use macOS with Xcode. For Android, install the Android SDK. From the repository root:
+Only the `devlease` executable is needed at runtime; it includes SQLite and the dashboard.
+For iOS, use macOS with Xcode. For Android, install the Android SDK.
+
+### Prebuilt binary
+
+Open **Assets** in the [latest release](https://github.com/plasticfiresam/devlease/releases/latest).
+Download `SHA256SUMS` and one archive for your system into an empty directory.
+You don't need Go or a C compiler.
+
+| System | `uname -sm` | Archive suffix |
+| --- | --- | --- |
+| macOS, Apple Silicon | `Darwin arm64` | `darwin-arm64.tar.gz` |
+| macOS, Intel | `Darwin x86_64` | `darwin-amd64.tar.gz` |
+| Linux, ARM64 | `Linux aarch64` | `linux-arm64.tar.gz` |
+| Linux, Intel or AMD | `Linux x86_64` | `linux-amd64.tar.gz` |
+
+Release `v0.2.0` only includes an Apple Silicon archive. If your platform is missing,
+[build devlease from source](#from-source).
+
+In the download directory, verify the checksum and install the binary:
+
+```sh
+shasum -a 256 --check --ignore-missing SHA256SUMS &&
+  tar -xzf devlease-*.tar.gz devlease &&
+  mkdir -p "$HOME/.local/bin" &&
+  install -m 755 devlease "$HOME/.local/bin/devlease"
+```
+
+Add `$HOME/.local/bin` to `PATH` and run `devlease --help`.
+On Linux you can use `sha256sum` instead of `shasum -a 256`.
+
+### Homebrew
+
+These commands will be available once the [formula is published in the tap](#releases):
+
+```sh
+brew install plasticfiresam/tap/devlease
+brew upgrade devlease  # for subsequent updates
+```
+
+### From source
+
+With Go 1.24+ and a C compiler (SQLite via cgo), run from the repository root:
 
 ```sh
 go install .
 ```
 
-Add `$(go env GOPATH)/bin` to `PATH` unless you set `GOBIN`. Only the `devlease`
-executable is needed at runtime; it includes SQLite and the dashboard.
+Add `$(go env GOPATH)/bin` to `PATH` unless you set `GOBIN`.
 
-Before upgrading, finish active leases and back up `DEVLEASE_DIR`. Check `command -v devlease`
+### Upgrading
+
+Before upgrading, finish active leases, stop the service and back up `DEVLEASE_DIR`. Check `command -v devlease`
 and the path used by your hook. If using a LaunchAgent, run `devlease service install` with
 the new executable and your previous port. Only the Go version is supported. Do not run
 two different services on the same registry.
@@ -184,5 +226,20 @@ To edit the dashboard, install [Bun](https://bun.sh/). In `web/`, run
 `bun install --frozen-lockfile` and `bun run build`. Keep the generated
 `internal/devlease/dashboard.html` with the sources: installation and runtime need
 neither Node.js, Bun nor a CDN. Run `bun test` in `web/` to exercise the page in Chrome.
+
+### Releases
+
+After CI passes, push a new tag such as `v1.2.3`. The [release workflow](.github/workflows/release.yml)
+builds and checks the archives on all four platforms, creates a GitHub Release and attaches
+`SHA256SUMS` and the `devlease.rb` formula. Do not create the release manually first.
+For a preview without publishing, choose **Actions → release → Run workflow**.
+The version `0.0.0` archives and metadata will be available as workflow artifacts.
+
+To update Homebrew automatically, create the public `plasticfiresam/homebrew-tap` repository
+with an initial commit. In the `devlease` Actions settings, set the variable
+`HOMEBREW_TAP=plasticfiresam/homebrew-tap` and the secret `HOMEBREW_TAP_TOKEN` with
+**Contents: Read and write** access to the tap only. The workflow writes `Formula/devlease.rb`
+to the tap's default branch for the latest release. Without the variable this step is skipped;
+you can copy the formula from the release manually.
 
 License: [MIT](LICENSE).

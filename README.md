@@ -33,6 +33,16 @@ sequenceDiagram
 Для запуска достаточно одного бинарника `devlease`: в него включены SQLite и веб-панель.
 Для iOS нужны macOS и Xcode, для Android — Android SDK.
 
+### Homebrew
+
+[Формула](https://github.com/plasticfiresam/homebrew-tap) устанавливает готовый бинарник
+для macOS или Linux. Go и компилятор C не нужны.
+
+```sh
+brew install plasticfiresam/tap/devlease
+devlease --help
+```
+
 ### Готовый бинарник
 
 В [последнем выпуске](https://github.com/plasticfiresam/devlease/releases/latest) откройте
@@ -46,9 +56,6 @@ Go и компилятор C не нужны.
 | Linux, ARM64 | `Linux aarch64` | `linux-arm64.tar.gz` |
 | Linux, Intel или AMD | `Linux x86_64` | `linux-amd64.tar.gz` |
 
-В `v0.2.0` есть только архив для Apple Silicon. Если нужного архива нет,
-[соберите devlease из исходников](#из-исходников).
-
 В каталоге с загрузками проверьте контрольную сумму и установите бинарник:
 
 ```sh
@@ -60,15 +67,6 @@ shasum -a 256 --check --ignore-missing SHA256SUMS &&
 
 Добавьте `$HOME/.local/bin` в `PATH` и проверьте `devlease --help`.
 На Linux вместо `shasum -a 256` можно использовать `sha256sum`.
-
-### Homebrew
-
-Команды станут доступны после [публикации формулы в отдельном tap](#выпуск):
-
-```sh
-brew install plasticfiresam/tap/devlease
-brew upgrade devlease  # для последующих обновлений
-```
 
 ### Из исходников
 
@@ -83,6 +81,7 @@ go install .
 ### Обновление
 
 Перед обновлением завершите активные аренды, остановите сервис и сохраните резервную копию `DEVLEASE_DIR`.
+Если устанавливали через Homebrew, выполните `brew upgrade devlease`.
 Проверьте `command -v devlease` в терминале и путь в настройках хука. Если использовали
 LaunchAgent, выполните `devlease service install` новым бинарником с прежним портом.
 Поддерживается только версия на Go; не запускайте два разных сервиса на одном реестре.
@@ -238,11 +237,13 @@ Bun и доступ к CDN не нужны. `bun test` в этом же ката
 Для проверки без публикации выберите **Actions → release → Run workflow**:
 архивы и метаданные версии `0.0.0` останутся в артефактах запуска.
 
-Для автоматического обновления Homebrew создайте публичный репозиторий
-`plasticfiresam/homebrew-tap` с начальным коммитом. В настройках Actions репозитория
-`devlease` задайте переменную `HOMEBREW_TAP=plasticfiresam/homebrew-tap` и секрет
-`HOMEBREW_TAP_TOKEN` с правом **Contents: Read and write** только для tap.
-Workflow записывает `Formula/devlease.rb` в основную ветку tap для последнего релиза.
-Без переменной этот шаг пропускается: формулу можно перенести из релиза вручную.
+После публикации [workflow homebrew](.github/workflows/homebrew.yml) копирует `devlease.rb`
+из последнего стабильного релиза в `Formula/devlease.rb` репозитория `plasticfiresam/homebrew-tap`.
+Для повторной синхронизации выберите **Actions → homebrew → Run workflow** на `main`.
+Новый релиз не нужен. Если формула не изменилась, новый коммит не создаётся.
+
+Репозиторий tap задаёт переменная Actions `HOMEBREW_TAP`. Для записи используется
+SSH deploy key с доступом только к tap. Его закрытая часть хранится в секрете
+`HOMEBREW_TAP_DEPLOY_KEY` репозитория `devlease`. Без переменной синхронизация пропускается.
 
 Лицензия: [MIT](LICENSE).

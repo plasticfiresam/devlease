@@ -105,29 +105,6 @@ jobs:
   homebrew:
     needs: publish
     if: vars.HOMEBREW_TAP != ''
-    # Keep the latest-release check and the tap update in one critical section.
-    concurrency:
-      group: devlease-homebrew
-      queue: max
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Download the published formula for the latest release only
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
-          if [[ $latest == "$RELEASE_TAG" ]]; then
-            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern devlease.rb
-          fi
-      - name: Update the tap
-        if: hashFiles('devlease.rb') != ''
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          TAP: ${{ vars.HOMEBREW_TAP }}
-        run: |
-          sha=$(gh api "repos/$TAP/git/trees/HEAD?recursive=1" --jq '.tree[] | select(.path == "Formula/devlease.rb") | .sha')
-          args=()
-          if [[ -n $sha ]]; then args=(-f "sha=$sha"); fi
-          gh api --method PUT "repos/$TAP/contents/Formula/devlease.rb" "${args[@]}" \
-            -f "message=chore: update devlease to $RELEASE_TAG" -f "content=$(base64 -w0 devlease.rb)"
+    uses: ./.github/workflows/homebrew.yml
+    secrets:
+      HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}

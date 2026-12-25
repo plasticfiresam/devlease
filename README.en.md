@@ -32,6 +32,16 @@ sequenceDiagram
 Only the `devlease` executable is needed at runtime; it includes SQLite and the dashboard.
 For iOS, use macOS with Xcode. For Android, install the Android SDK.
 
+### Homebrew
+
+The [formula](https://github.com/plasticfiresam/homebrew-tap) installs a prebuilt binary
+for macOS or Linux. You don't need Go or a C compiler.
+
+```sh
+brew install plasticfiresam/tap/devlease
+devlease --help
+```
+
 ### Prebuilt binary
 
 Open **Assets** in the [latest release](https://github.com/plasticfiresam/devlease/releases/latest).
@@ -45,9 +55,6 @@ You don't need Go or a C compiler.
 | Linux, ARM64 | `Linux aarch64` | `linux-arm64.tar.gz` |
 | Linux, Intel or AMD | `Linux x86_64` | `linux-amd64.tar.gz` |
 
-Release `v0.2.0` only includes an Apple Silicon archive. If your platform is missing,
-[build devlease from source](#from-source).
-
 In the download directory, verify the checksum and install the binary:
 
 ```sh
@@ -59,15 +66,6 @@ shasum -a 256 --check --ignore-missing SHA256SUMS &&
 
 Add `$HOME/.local/bin` to `PATH` and run `devlease --help`.
 On Linux you can use `sha256sum` instead of `shasum -a 256`.
-
-### Homebrew
-
-These commands will be available once the [formula is published in the tap](#releases):
-
-```sh
-brew install plasticfiresam/tap/devlease
-brew upgrade devlease  # for subsequent updates
-```
 
 ### From source
 
@@ -81,7 +79,8 @@ Add `$(go env GOPATH)/bin` to `PATH` unless you set `GOBIN`.
 
 ### Upgrading
 
-Before upgrading, finish active leases, stop the service and back up `DEVLEASE_DIR`. Check `command -v devlease`
+Before upgrading, finish active leases, stop the service and back up `DEVLEASE_DIR`.
+For Homebrew installations, run `brew upgrade devlease`. Check `command -v devlease`
 and the path used by your hook. If using a LaunchAgent, run `devlease service install` with
 the new executable and your previous port. Only the Go version is supported. Do not run
 two different services on the same registry.
@@ -235,11 +234,13 @@ builds and checks the archives on all four platforms, creates a GitHub Release a
 For a preview without publishing, choose **Actions → release → Run workflow**.
 The version `0.0.0` archives and metadata will be available as workflow artifacts.
 
-To update Homebrew automatically, create the public `plasticfiresam/homebrew-tap` repository
-with an initial commit. In the `devlease` Actions settings, set the variable
-`HOMEBREW_TAP=plasticfiresam/homebrew-tap` and the secret `HOMEBREW_TAP_TOKEN` with
-**Contents: Read and write** access to the tap only. The workflow writes `Formula/devlease.rb`
-to the tap's default branch for the latest release. Without the variable this step is skipped;
-you can copy the formula from the release manually.
+After publication, the [homebrew workflow](.github/workflows/homebrew.yml) copies `devlease.rb`
+from the latest stable release to `Formula/devlease.rb` in `plasticfiresam/homebrew-tap`.
+To sync again, choose **Actions → homebrew → Run workflow** on `main`. No new release is
+needed. If the formula is unchanged, the workflow skips the commit.
+
+The `HOMEBREW_TAP` Actions variable selects the tap repository. An SSH deploy key grants
+write access only to that tap. Its private key is stored in the `HOMEBREW_TAP_DEPLOY_KEY`
+secret in `devlease`. Without the variable, the workflow skips synchronization.
 
 License: [MIT](LICENSE).

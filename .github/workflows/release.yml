@@ -105,6 +105,10 @@ jobs:
   homebrew:
     needs: publish
     if: vars.HOMEBREW_TAP != ''
+    # Keep the latest-release check and the tap update in one critical section.
+    concurrency:
+      group: devlease-homebrew
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

@@ -2,10 +2,10 @@
 
 **Общий пул iOS-симуляторов и Android-эмуляторов для AI-агентов и разработчиков на одной машине.**
 
-[English](README.en.md) · [Быстрый старт](#быстрый-старт) · [Примеры](examples/README.md) · [Документация](#документация)
+[English](README.en.md) · [Установка](#установка) · [Быстрый старт](#быстрый-старт) · [Примеры](examples/README.md) · [Документация](#документация)
 
 [![CI](https://github.com/plasticfiresam/devlease/actions/workflows/ci.yml/badge.svg)](https://github.com/plasticfiresam/devlease/actions/workflows/ci.yml)
-[![Go 1.24+](https://img.shields.io/badge/Go-1.24%2B-blue)](go.mod)
+[![Последний выпуск](https://img.shields.io/github/v/release/plasticfiresam/devlease)](https://github.com/plasticfiresam/devlease/releases/latest)
 [![MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 Два агента запускают тесты одновременно. Один переустанавливает приложение на iPhone,
@@ -30,17 +30,59 @@ sequenceDiagram
 
 ## Установка
 
-Для сборки на macOS или Linux нужны Go 1.24+ и компилятор C (SQLite через cgo).
-Для iOS нужны macOS и Xcode, для Android — Android SDK. Из корня репозитория:
+Для запуска достаточно одного бинарника `devlease`: в него включены SQLite и веб-панель.
+Для iOS нужны macOS и Xcode, для Android — Android SDK.
+
+### Готовый бинарник
+
+В [последнем выпуске](https://github.com/plasticfiresam/devlease/releases/latest) откройте
+**Assets**. Скачайте в пустой каталог `SHA256SUMS` и один архив для своей системы.
+Go и компилятор C не нужны.
+
+| Система | `uname -sm` | Окончание имени архива |
+| --- | --- | --- |
+| macOS, Apple Silicon | `Darwin arm64` | `darwin-arm64.tar.gz` |
+| macOS, Intel | `Darwin x86_64` | `darwin-amd64.tar.gz` |
+| Linux, ARM64 | `Linux aarch64` | `linux-arm64.tar.gz` |
+| Linux, Intel или AMD | `Linux x86_64` | `linux-amd64.tar.gz` |
+
+В `v0.2.0` есть только архив для Apple Silicon. Если нужного архива нет,
+[соберите devlease из исходников](#из-исходников).
+
+В каталоге с загрузками проверьте контрольную сумму и установите бинарник:
+
+```sh
+shasum -a 256 --check --ignore-missing SHA256SUMS &&
+  tar -xzf devlease-*.tar.gz devlease &&
+  mkdir -p "$HOME/.local/bin" &&
+  install -m 755 devlease "$HOME/.local/bin/devlease"
+```
+
+Добавьте `$HOME/.local/bin` в `PATH` и проверьте `devlease --help`.
+На Linux вместо `shasum -a 256` можно использовать `sha256sum`.
+
+### Homebrew
+
+Команды станут доступны после [публикации формулы в отдельном tap](#выпуск):
+
+```sh
+brew install plasticfiresam/tap/devlease
+brew upgrade devlease  # для последующих обновлений
+```
+
+### Из исходников
+
+Нужны Go 1.24+ и компилятор C (SQLite через cgo). Из корня репозитория:
 
 ```sh
 go install .
 ```
 
-Добавьте `$(go env GOPATH)/bin` в `PATH`, если не задан свой `GOBIN`. Для запуска
-нужен только бинарник `devlease`: в него включены SQLite и веб-панель.
+Добавьте `$(go env GOPATH)/bin` в `PATH`, если не задан свой `GOBIN`.
 
-Перед обновлением завершите активные аренды и сохраните резервную копию `DEVLEASE_DIR`.
+### Обновление
+
+Перед обновлением завершите активные аренды, остановите сервис и сохраните резервную копию `DEVLEASE_DIR`.
 Проверьте `command -v devlease` в терминале и путь в настройках хука. Если использовали
 LaunchAgent, выполните `devlease service install` новым бинарником с прежним портом.
 Поддерживается только версия на Go; не запускайте два разных сервиса на одном реестре.
@@ -187,5 +229,20 @@ Go-тесты с `-race` и интеграционные тесты контра
 `bun install --frozen-lockfile`, затем `bun run build`. Сохраните собранный
 `internal/devlease/dashboard.html` вместе с исходниками: при установке и запуске Node.js,
 Bun и доступ к CDN не нужны. `bun test` в этом же каталоге проверяет страницу в Chrome.
+
+### Выпуск
+
+После успешного CI отправьте новый тег вида `v1.2.3`. [Workflow release](.github/workflows/release.yml)
+соберёт и проверит архивы на четырёх платформах, создаст GitHub Release и приложит
+`SHA256SUMS` и формулу `devlease.rb`. Не создавайте релиз вручную заранее.
+Для проверки без публикации выберите **Actions → release → Run workflow**:
+архивы и метаданные версии `0.0.0` останутся в артефактах запуска.
+
+Для автоматического обновления Homebrew создайте публичный репозиторий
+`plasticfiresam/homebrew-tap` с начальным коммитом. В настройках Actions репозитория
+`devlease` задайте переменную `HOMEBREW_TAP=plasticfiresam/homebrew-tap` и секрет
+`HOMEBREW_TAP_TOKEN` с правом **Contents: Read and write** только для tap.
+Workflow записывает `Formula/devlease.rb` в основную ветку tap для последнего релиза.
+Без переменной этот шаг пропускается: формулу можно перенести из релиза вручную.
 
 Лицензия: [MIT](LICENSE).

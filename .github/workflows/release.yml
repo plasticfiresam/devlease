@@ -1,0 +1,133 @@
+name: release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Manual runs package a preview, even when dispatched on a tag.
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || 'v0.0.0' }}
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+      - name: Build a native archive with SQLite
+        shell: bash
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          flags=()
+          if [[ $RUNNER_OS == Linux ]]; then
+            # Avoid a runtime dependency on the build runner's glibc or loadable SQLite extensions.
+            flags=(-tags 'netgo,osusergo,sqlite_omit_load_extension' -ldflags '-linkmode=external -extldflags=-static')
+          fi
+          go build -trimpath "${flags[@]}" -o "$RUNNER_TEMP/devlease" .
+          archive="devlease-${RELEASE_TAG#v}-$(go env GOOS)-$(go env GOARCH).tar.gz"
+          tar -czf "$RUNNER_TEMP/$archive" LICENSE README.md README.en.md -C "$RUNNER_TEMP" devlease
+      - name: Run the unpacked CLI outside the checkout
+        shell: bash
+        run: |
+          export HOME="$RUNNER_TEMP/smoke"
+          mkdir "$HOME"
+          cd "$HOME" || exit 1
+          export DEVLEASE_DIR="$HOME/registry" DEVLEASE_FAKE_FILE="$HOME/devices.json"
+          echo '[]' > "$DEVLEASE_FAKE_FILE"
+          tar -xzf "$RUNNER_TEMP"/devlease-*.tar.gz
+          ./devlease --help
+          ./devlease db stats
+      - uses: actions/upload-artifact@v6
+        with:
+          name: binary-${{ matrix.runner }}
+          path: ${{ runner.temp }}/devlease-*.tar.gz
+          if-no-files-found: error
+
+  metadata:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
+      - name: Prepare checksums and Homebrew formula
+        run: |
+          python3 scripts/release_metadata.py "$RELEASE_TAG" dist
+          ruby -c dist/devlease.rb
+      - uses: actions/upload-artifact@v6
+        with:
+          name: metadata
+          path: |
+            dist/SHA256SUMS
+            dist/devlease.rb
+          if-no-files-found: error
+
+  publish:
+    needs: metadata
+    if: github.event_name == 'push'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          merge-multiple: true
+      - name: Publish the verified archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "${RELEASE_TAG#v}" --generate-notes devlease-*.tar.gz SHA256SUMS devlease.rb
+
+  homebrew:
+    needs: publish
+    if: vars.HOMEBREW_TAP != ''
+    # Keep the latest-release check and the tap update in one critical section.
+    concurrency:
+      group: devlease-homebrew
+      queue: max
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Download the published formula for the latest release only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if [[ $latest == "$RELEASE_TAG" ]]; then
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern devlease.rb
+          fi
+      - name: Update the tap
+        if: hashFiles('devlease.rb') != ''
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP: ${{ vars.HOMEBREW_TAP }}
+        run: |
+          sha=$(gh api "repos/$TAP/git/trees/HEAD?recursive=1" --jq '.tree[] | select(.path == "Formula/devlease.rb") | .sha')
+          args=()
+          if [[ -n $sha ]]; then args=(-f "sha=$sha"); fi
+          gh api --method PUT "repos/$TAP/contents/Formula/devlease.rb" "${args[@]}" \
+            -f "message=chore: update devlease to $RELEASE_TAG" -f "content=$(base64 -w0 devlease.rb)"

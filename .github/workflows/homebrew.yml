@@ -1,0 +1,49 @@
+name: homebrew
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      HOMEBREW_TAP_DEPLOY_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+# Always resolve the latest release inside the lock, including on manual retries.
+concurrency:
+  group: devlease-homebrew
+  queue: max
+
+jobs:
+  sync:
+    if: vars.HOMEBREW_TAP != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Download the latest published formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern devlease.rb
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ vars.HOMEBREW_TAP }}
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: tap
+      - name: Publish the formula if it changed
+        working-directory: tap
+        run: |
+          install -Dm644 ../devlease.rb Formula/devlease.rb
+          git add -- Formula/devlease.rb
+          if git diff --cached --quiet; then
+            echo "Formula already matches $RELEASE_TAG"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "chore: update devlease to $RELEASE_TAG"
+          git push origin HEAD
